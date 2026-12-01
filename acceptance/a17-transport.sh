@@ -1,8 +1,9 @@
 #!/bin/sh
 # A17 — the transport limits an unauthenticated caller meets (2026-11-21 audit).
 #
-#   a17a  a caller body over 8 MiB is refused on the declared length, before any
+#   a17a  a caller body over 16 MiB is refused on the declared length, before any
 #         byte is buffered, and the process's memory does not move
+#   a17e  the 8.18 MiB body the old 8 MiB cap refused reaches the leg again
 #   a17b  a half-sent request is refused at the 30 s read timeout instead of held
 #   a17c  every JSON read carries no-store and nosniff
 #   a17d  a HEAD answers the headers and no body
@@ -25,16 +26,16 @@ echo
 echo "=== A17a: a body over the cap is a 413 on the declared length"
 pid=$(gw_pid)
 before=$(rss_kb "$pid")
-# 30 MiB: just under the old 32 MiB cap, so this is the size that used to be
-# buffered whole and only then rejected. The declared Content-Length is what the
-# library checks, before a byte of it is read.
-head -c 31457280 /dev/zero | tr '\0' 'x' >"$RUN/a17-big.bin"
-assert_eq "A17a a 30 MiB login body is 413" \
+# 18 MiB: the smallest round size over the 16 MiB cap, so this is the boundary the
+# framing check is proved on. What matters is that the declared Content-Length is
+# checked before a byte of it is read, not the size itself.
+head -c 18874368 /dev/zero | tr '\0' 'x' >"$RUN/a17-big.bin"
+assert_eq "A17a an 18 MiB login body is 413" \
   "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
        -H 'Content-Type: application/json' --data-binary "@$RUN/a17-big.bin" \
        "$GW_URL/session/login")" "413"
 # The read never happened, so the heap never grew by the body. 60 MB of slack is
-# generous against a 30 MB body and narrow against the ~190 MB the old cap cost.
+# generous against an 18 MB body and narrow against the ~270 MB buffering it costs.
 after=$(rss_kb "$pid")
 grew=$(( after - before ))
 assert_eq "A17a the process did not buffer the refused body" \
@@ -135,6 +136,40 @@ assert_eq "A17d HEAD /healthz returns no body" "$(raw_body_bytes "$RUN/a17-head.
 raw_probe HEAD /v1/models "$(admin_token_header)" >"$RUN/a17-models.raw"
 assert_eq "A17d HEAD /v1/models returns no body" "$(raw_body_bytes "$RUN/a17-models.raw")" "0"
 assert_ne "A17d HEAD /v1/models still declares its length" "$(raw_clen "$RUN/a17-models.raw")" ""
+
+echo
+echo "=== A17e: the body the old 8 MiB cap refused is served"
+# The regression this case exists for: opencode grew a chat body to 8,581,130 bytes
+# (8.18 MiB) and the 8 MiB cap answered a bare 413, so the caller saw "Provider
+# request failed with HTTP 413" with no route and no log line (measured 2026-12-01,
+# two of them in the Caddy access log). The same body has to reach the leg now.
+python3 - "$RUN/a17-agent.json" <<'PY'
+import json, sys
+# 8,581,130 is the exact Content-Length the caller was refused on, so the case is
+# the measurement and not an approximation of it. The content string is grown
+# until the serialized body lands on that length; padding after the JSON would
+# make it invalid, and padding anywhere else changes a different field.
+target = 8_581_130
+base = {"model": "leg-a", "stream": False,
+        "messages": [{"role": "user", "content": ""}]}
+fixed = len(json.dumps(base))
+body = {"model": "leg-a", "stream": False,
+        "messages": [{"role": "user", "content": "x" * (target - fixed)}]}
+raw = json.dumps(body)
+assert len(raw) == target, (len(raw), target)
+with open(sys.argv[1], "w") as f:
+    f.write(raw)
+PY
+assert_eq "A17e the case body is the length the caller was refused on" \
+  "$(wc -c <"$RUN/a17-agent.json" | tr -d ' ')" "8581130"
+assert_eq "A17e an 8.18 MiB chat body reaches the leg" \
+  "$(curl -sS -o "$RUN/a17-agent.out" -w '%{http_code}' --max-time 30 -X POST \
+       -H 'Content-Type: application/json' --data-binary "@$RUN/a17-agent.json" \
+       "$GW_URL/v1/chat/completions")" "200"
+# A 413 here would have come from the transport, which is what has to be gone: the
+# leg was dialled, so the body was read, parsed and forwarded.
+assert_present "A17e the leg answered it" "$RUN/a17-agent.out" "choices"
+rm -f "$RUN/a17-agent.json" "$RUN/a17-agent.out"
 
 kill_stubs
 finish

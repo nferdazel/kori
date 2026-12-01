@@ -11,6 +11,30 @@ this one, is the answer to "what is live".
 
 ## [Unreleased]
 
+### Fixed
+
+- A coding agent session is no longer refused for outgrowing the body cap. `MaxRequestBytes` moves
+  from 8 MiB to 16 MiB. An agent rewrites its whole history every turn, so a chat body grows
+  monotonically and passes 8 MiB long before the context limit does: opencode was answered a bare
+  `413` at 8,581,130 bytes (8.18 MiB) with no route and no row in `requests.jsonl`, because the
+  transport refuses on the declared `Content-Length` before any handler runs (measured 2026-12-01,
+  the two matching records in the host's Caddy access log). The same session direct to the provider
+  worked, which is what made it look like a provider fault.
+- `MemoryMax` on the unit moves from 512M to 1G, which is what makes the larger cap safe rather than
+  a slower failure. Reading and forwarding a body costs about 15x its size in RSS on the production
+  binary and those pages are not returned to the OS afterwards (measured on qouver1 with the deployed
+  binary: 1 MiB -> 15 MB, 4 MiB -> 61 MB, 7 MiB -> 106 MB, linear; the deployed container was already
+  at 458 MB of its 512M ceiling on ordinary traffic). A 16 MiB body is ~240 MB of peak, so the old
+  ceiling would have turned the first large request into an OOM kill instead of a `413`.
+
+### Changed
+
+- `a17` measures the new boundary instead of the old one. A17a now asserts an 18 MiB body is a `413`
+  on the declared length with RSS flat, and the new A17e sends the exact 8,581,130-byte body the old
+  cap refused and requires the leg to answer `200`, so the regression is the case and not a comment.
+  `README` and the constant's comment say 16 MiB and why, and the unit's leak-guard comment now
+  derives its ceiling from the cap instead of calling 512M a measurement.
+
 ## [0.10.9] - 2026-11-27
 
 ### Fixed

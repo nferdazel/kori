@@ -56,13 +56,24 @@ const
   LogFileMode = 0o640
   ## The cap on a caller's body, enforced by the HTTP layer before a byte is
   ## buffered: a declared Content-Length over it is a 413 on the framing check.
-  ## 8 MiB is ten times the largest legitimate body this gateway is sent — a
-  ## 200k-token chat request is under 1 MB, and there is no image, audio or batch
-  ## path to carry anything bigger — and it is small enough that an
-  ## unauthenticated POST cannot hold the container's 512M budget. Before this it
-  ## was 32 MiB, which one 30 MiB login body turned into ~190 MB of RSS at a
-  ## caller who never authenticated (measured, SEC-1).
-  MaxRequestBytes* = 8_388_608
+  ## An unauthenticated POST over it never reaches a handler and never allocates.
+  ##
+  ## The size is set by what a coding agent actually sends, not by the worst case.
+  ## A 200k-token chat request is under 1 MB, but an agent session rewrites its
+  ## whole history on every turn, so the body grows monotonically and passes 8 MiB
+  ## long before the context limit does: opencode was refused at 8,581,130 bytes
+  ## (8.18 MiB) on 2026-12-01, which is what the old 8 MiB cap rejected. 16 MiB is
+  ## twice that measured body, so one agent session has room to double before a
+  ## restart, and it stays inside the memory the unit gives this process.
+  ##
+  ## The number has to be read together with `MemoryMax`: reading a body and
+  ## forwarding it costs ~15x its size in RSS on the production binary (measured
+  ## on qouver1 over 1 to 7 MiB, linear, and the pages are not returned to the OS
+  ## afterwards), so 16 MiB is ~240 MB of peak, and `ops/systemd/kori-api.container`
+  ## carries the 1G ceiling that keeps two of those from being an OOM kill. Raising
+  ## this without that ceiling is how the old 32 MiB cap turned one 30 MiB login
+  ## body into ~190 MB of RSS against a 512M budget (SEC-1).
+  MaxRequestBytes* = 16_777_216
   MaxHeaderBytes = 65_536
   ## Bounds the *answer* read from an upstream, not a caller's body.
   MaxBodyBytes = 67_108_864

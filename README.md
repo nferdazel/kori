@@ -597,7 +597,7 @@ KORI_BIN=./apps/api/src/kori sh acceptance/selftest.sh  # proves the harness its
 | a14 | `cost_usd`, the SIGHUP reload, log rotation and `/metrics` (DEC-15 to DEC-18) |
 | a15 | the System One door: passthrough, its own log line, a bad model, a caller's 400 and an unconfigured door (DEC-19) |
 | a16 | the admin gate: `401` without a credential, `404` with no token file, the cookie flags, the login limit, `429`, and `/healthz` still open (DEC-20) |
-| a17 | the anonymous transport limits: a body over 8 MiB is a `413` before it is buffered, a half-sent request is released at the 30 s read timeout, every JSON read is `no-store` + `nosniff`, and `HEAD` carries no body |
+| a17 | the anonymous transport limits: a body over 16 MiB is a `413` before it is buffered, a body of the 8.18 MiB an agent session sends still reaches the leg, a half-sent request is released at the 30 s read timeout, every JSON read is `no-store` + `nosniff`, and `HEAD` carries no body |
 
 Cases use logical port numbers; `acceptance/lib.sh` resolves each to a free port per run, so a run
 leaves nothing behind and can be repeated immediately.

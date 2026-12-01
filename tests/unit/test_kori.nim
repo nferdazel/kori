@@ -1686,7 +1686,8 @@ block:
   # The two numbers the transport depends on. Both are enforced outside Nim code
   # this test can reach, so what is checked here is that they are the values the
   # acceptance harness measures against.
-  check "a caller's body cap is 8 MiB, not the old 32", MaxRequestBytes == 8_388_608
+  check "a caller's body cap is 16 MiB, twice the 8 the agent outgrew",
+    MaxRequestBytes == 16_777_216
   check "the read timeout is 30 s", ReadTimeoutMs == 30_000
   # D-2. The streaming first byte is a rule now, so two prompt sizes must get two
   # different windows. 200 KiB is the 50k-token case that p90'd at 20.8 s; the cap
