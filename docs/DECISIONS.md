@@ -567,7 +567,7 @@ not a fitted constant, and the constant's comment says so.
 steps prove the rule rather than a number — the same 17 s delay fails a short body and serves a
 200 KiB one, on the same stub, so a pass cannot be the provider being faster. A retry or a failover
 caused by a genuinely slow-but-alive long prompt is now a failure of this rule to be wide enough, not
-of the provider. The cap means a 1 MiB prompt and an 8 MiB prompt get the same window; the 300 s
+of the provider. The cap means a 1 MiB prompt and a 16 MiB prompt get the same window; the 300 s
 non-streaming total still bounds the request as a whole.
 
 ---

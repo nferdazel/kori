@@ -81,8 +81,11 @@ TimeoutStopSec=25
 # that needed a kill is a bug in the drain, not a normal stop.
 PrivateTmp=true
 # Leak guard, not a measurement. A gateway with one upstream per request should sit in the
-# tens of MB; 512M means a leak or an unbounded buffer.
-MemoryMax=512M
+# tens of MB. The ceiling is the caller's body cap times the ~10x that reading and forwarding a
+# body costs in RSS now that the chat path holds one buffer (measured on qouver1, linear from 1 to
+# 7 MiB and ~15x before the per-frame copies were removed; pages are not returned afterwards):
+# 16 MiB of body is ~160 MB peak, so 1G holds several of them in flight and still fails a leak.
+MemoryMax=1G
 
 [Install]
 WantedBy=default.target
