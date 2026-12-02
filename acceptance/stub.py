@@ -185,7 +185,15 @@ def read_head(conn):
     return head + b"\r\n\r\n", headers, rest
 
 
-def read_body(conn, headers, rest, limit=4 * 1024 * 1024):
+def read_body(conn, headers, rest, limit=32 * 1024 * 1024):
+    # Read the whole declared body before answering. A limit below the body makes
+    # the stub answer while the gateway is still writing, and closing a socket
+    # with unread bytes resets it: the answer then races the tail of the request,
+    # which is how the same case passes on one host and returns nothing at all on
+    # another. 32 MiB is above the 16 MiB a caller may send, so every case body
+    # fits; the limit guards against a bogus Content-Length, it is not a policy.
+    # A17e's 8,581,130-byte body sat on the old 4 MiB limit and captured only
+    # ~4.2 MB of it while still answering 200.
     try:
         want = int(headers.get("content-length", "0") or "0")
     except ValueError:

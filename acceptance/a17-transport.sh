@@ -162,14 +162,54 @@ with open(sys.argv[1], "w") as f:
 PY
 assert_eq "A17e the case body is the length the caller was refused on" \
   "$(wc -c <"$RUN/a17-agent.json" | tr -d ' ')" "8581130"
-assert_eq "A17e an 8.18 MiB chat body reaches the leg" \
-  "$(curl -sS -o "$RUN/a17-agent.out" -w '%{http_code}' --max-time 30 -X POST \
-       -H 'Content-Type: application/json' --data-binary "@$RUN/a17-agent.json" \
-       "$GW_URL/v1/chat/completions")" "200"
+# Written on the wire, not through curl: curl offers `100-continue` on a body this
+# large and then reports the informational status as the answer, and it also hides
+# a body that never got written as a bare `000` (main, 2026-12-02, two runs). The
+# two facts this case is for are the status and the bytes the leg received, so the
+# client here only writes the request and reports what came back.
+post_out=$(python3 - "$GW_HOST" "$GW_PORT" "$RUN/a17-agent.json" <<'PY'
+import socket, sys, time
+host, port, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+body = open(path, "rb").read()
+s = socket.create_connection((host, port), timeout=10)
+req = ("POST /v1/chat/completions HTTP/1.1\r\n"
+       "Host: probe\r\n"
+       "Content-Type: application/json\r\n"
+       "Content-Length: %d\r\n"
+       "Connection: close\r\n\r\n" % len(body)).encode()
+start = time.time()
+s.sendall(req)
+s.sendall(body)
+s.settimeout(90)
+chunks = []
+try:
+    while True:
+        data = s.recv(65536)
+        if not data:
+            break
+        chunks.append(data)
+except socket.timeout:
+    pass
+s.close()
+raw = b"".join(chunks)
+head, sep, answer = raw.partition(b"\r\n\r\n")
+code = head.split(b" ")[1].decode() if sep and head else "000"
+open(sys.argv[3] + ".out", "wb").write(answer if sep else b"")
+print("code=%s bytes=%d t=%.2f" % (code, len(answer) if sep else 0, time.time() - start))
+PY
+)
+post_code=$(printf '%s' "$post_out" | sed -n 's/^code=\([0-9]*\).*/\1/p')
+assert_eq "A17e an 8.18 MiB chat body reaches the leg" "$post_code" "200"
+# The status alone passed while the answer never arrived, so the bytes the leg was
+# handed are the assertion: an under-read here is the difference between "the body
+# was forwarded" and "the stub answered before the gateway finished writing it".
+assert_eq "A17e the leg received every byte of it" \
+  "$(raw_body_bytes "$RUN/leg-a.req")" "8581130"
 # A 413 here would have come from the transport, which is what has to be gone: the
 # leg was dialled, so the body was read, parsed and forwarded.
-assert_present "A17e the leg answered it" "$RUN/a17-agent.out" "choices"
-rm -f "$RUN/a17-agent.json" "$RUN/a17-agent.out"
+assert_present "A17e the leg answered it" "$RUN/a17-agent.json.out" "choices"
+[ "$post_code" = "200" ] || note "A17e probe: $post_out"
+rm -f "$RUN/a17-agent.json" "$RUN/a17-agent.json.out"
 
 kill_stubs
 finish
