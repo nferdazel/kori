@@ -11,6 +11,49 @@ this one, is the answer to "what is live".
 
 ## [Unreleased]
 
+## [0.10.10] - 2026-12-02
+
+### Fixed
+
+- A chat body is no longer copied once per `{.async.}` frame on its way to the leg. `Request` is a
+  value type holding `body: string`, and an async proc keeps its parameters in the closure behind
+  the future it returns, so every hop of the chat path kept its own whole copy of the body
+  (measured: +8.65 MB per hop for an 8.58 MB body, five hops deep). `dispatch` and `routeRequest`
+  now take the request as `sink`, the two proxy doors move the body into one `Caller` ref, and
+  everything below them carries that ref. A leg that needs no edit is handed the caller's own
+  request: the body is duplicated only when a byte actually changes (the usage injection, a model
+  rewrite, a clamped effort).
+- The three top-level reads the walk needs before dialling (`model`, `reasoning_effort`, `stream`)
+  are answered by one parse instead of three. Each `parseJson` built a full tree of the body to read
+  one scalar (71 ms against 22 ms on an 8.58 MB body, measured), and the second and third trees were
+  alive at the same time as the first.
+- Together, on the same 7.34 MB body: 126 MB peak RSS (17.6x) before, 72 MB (10.1x) after on a
+  local build; at 8.58 MB, 134 MB (16.1x) before and 92 MB (11.0x) after. The remaining floor is
+  the transport's own `recv` plus `request.body`, which is `asynchttpserver`'s and not ours
+  (measured 7.0x on the same body with no handler work at all).
+- A coding agent session is no longer refused for outgrowing the body cap. `MaxRequestBytes` moves
+  from 8 MiB to 16 MiB. An agent rewrites its whole history every turn, so a chat body grows
+  monotonically and passes 8 MiB long before the context limit does: opencode was answered a bare
+  `413` at 8,581,130 bytes (8.18 MiB) with no route and no row in `requests.jsonl`, because the
+  transport refuses on the declared `Content-Length` before any handler runs (measured 2026-12-01,
+  the two matching records in the host's Caddy access log). The same session direct to the provider
+  worked, which is what made it look like a provider fault.
+- `MemoryMax` on the unit moves from 512M to 1G, which is what makes the larger cap safe rather than
+  a slower failure. Reading and forwarding a body cost about 15x its size in RSS on the production
+  binary, and those pages are not returned to the OS afterwards (measured on qouver1 with the deployed
+  binary: 1 MiB -> 15 MB, 4 MiB -> 61 MB, 7 MiB -> 106 MB, linear; the deployed container was already
+  at 458 MB of its 512M ceiling on ordinary traffic). The copy fix above brings that to about 10x,
+  and a 16 MiB body stays around 160 MB; the 1G ceiling keeps room for the sessions that arrive at
+  once instead of turning the first large request into an OOM kill.
+
+### Changed
+
+- `a17` measures the new boundary instead of the old one. A17a now asserts an 18 MiB body is a `413`
+  on the declared length with RSS flat, and the new A17e sends the exact 8,581,130-byte body the old
+  cap refused and requires the leg to answer `200`, so the regression is the case and not a comment.
+  `README` and the constant's comment say 16 MiB and why, and the unit's leak-guard comment now
+  derives its ceiling from the cap instead of calling 512M a measurement.
+
 ## [0.10.9] - 2026-11-27
 
 ### Fixed
