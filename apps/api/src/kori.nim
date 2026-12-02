@@ -36,9 +36,15 @@
 # docs/ARCHITECTURE.md, "Not built", is the list this comment must agree with.
 
 import std/[algorithm, asyncdispatch, asyncnet, base64, exitprocs, hashes,
-            httpcore, json, net, options, os, posix, strutils, sysrand, tables,
+            json, net, options, os, posix, strutils, sysrand, tables,
             times, uri]
-import std/asynchttpserver
+# Status codes only: httpcore's HttpHeaders would collide with the transport's.
+from std/httpcore import HttpCode, Http200, Http204, Http302, Http400, Http401,
+  Http403, Http404, Http405, Http409, Http413, Http429, Http500
+
+# The transport. Handlers run on its worker threads; only the dispatcher in `main()` touches
+# the gateway.
+import qummy
 
 import generated/static_files
 # KoriVersion comes from VERSION through tools/gen-version.sh, so /healthz, /admin/state and the
@@ -78,11 +84,8 @@ const
   MaxHeaderBytes = 65_536
   ## Bounds the *answer* read from an upstream, not a caller's body.
   MaxBodyBytes = 67_108_864
-  ## The one deadline the HTTP library enforces, not this binary: from the first
-  ## byte of a request to its last, headers and body included, and the idle time
-  ## between two requests on a keep-alive connection. Without it a half-sent
-  ## header block holds its connection and buffers for ever (SEC-2). It is looser
-  ## than every other deadline because it bounds the caller, not a provider.
+  ## How long a caller may stall inside its header block before the transport closes
+  ## the connection (SEC-2, A17b).
   ReadTimeoutMs* = 30_000
 
   # SPEC §3b.1. Every number is a deadline this binary enforces itself.
@@ -109,6 +112,23 @@ const
   # flight get this budget, and the process exits 0 inside that window.
   ShutdownDrainMs* = 5_000
   ShutdownPollMs = 20
+
+  # Transport bounds. Each replaces something the previous transport did not limit.
+  ## In-flight ceiling: a worker is parked for the whole life of its request.
+  ## Measured 66 threads and 11.7 MB RSS idle, against the unit's PidsLimit=128.
+  WorkerThreads* = 64
+  ## Waiting requests past the ceiling. Above this the caller gets a 503 instead of
+  ## another body held in the heap.
+  MaxQueuedRequests = 4 * WorkerThreads
+  ## Whole-body deadline: 16 MiB in 60 s is about 2 Mbit/s.
+  BodyTimeoutS = 60.0
+  ## Keep-alive, above Caddy's idle so a scrape reuses the connection.
+  IdleTimeoutS = 60.0
+  ## A caller that stopped reading. Same order as the file-transfer deadline.
+  WriteTimeoutS = 300.0
+  ## Outlives ShutdownDrainMs so the last answer still flushes. With the transport's
+  ## one second of worker join the whole stop stays under podman's 15 s.
+  TransportDrainS = 6.0
 
   # SPEC §4: the token call gets its own budget on top of connect and TLS, so a
   # hung token endpoint is a refresh timeout and never a slow provider.
@@ -2040,16 +2060,24 @@ proc isSuccessStatus(status: int): bool =
 # ------------------------------------------------------------- request body ---
 
 type
-  # The client's request, held once for the whole call. `Request` is a value type
-  # holding `body: string`, and an `{.async.}` proc keeps its parameters in the
-  # closure behind the future it returns, so handing the request down the chat path
-  # copied the whole body at every frame (measured on qouver1: +8.65 MB per hop for
-  # an 8.58 MB body, five hops deep). One ref carries the same request with no
-  # per-frame copy; `asCaller` moves the body into it, so the only body buffers left
-  # are the transport's own read and write.
-  #
-  # Handlers that cap their body (login, admin overrides) still take a plain
-  # `Request`, so their copy is bounded by that cap and not by `MaxRequestBytes`.
+  # The transport's request object, aliased so kori's `Request` below can keep the
+  # name every handler already reads.
+  QummyRequest = qummy.Request
+
+  # A request as kori sees it. The body stays in `wire` (the transport's object) and
+  # is read through it, so twenty async frames still share one buffer. The small
+  # fields are copied once per request. `bodyOverride` holds bytes a leg is sent
+  # instead of the caller's (R10 usage key, model rewrite).
+  Request* = object
+    wire: QummyRequest
+    httpMethod*: string
+    path*: string
+    query*: string
+    headers*: HttpHeaders
+    bodyOverride*: string
+    hasOverride*: bool
+
+  # One ref, so an async frame copies a pointer instead of the request's strings.
   Caller* = ref Request
 
   ChatFacts* = object
@@ -2061,32 +2089,27 @@ type
     effort*: string
     stream*: bool
 
+template body*(request: Request): string =
+  ## The bytes a leg is sent. A template, so reading it never copies 8 MiB. `wire` is
+  ## nil in the unit tests.
+  (if request.hasOverride: request.bodyOverride
+   elif request.wire != nil: request.wire.body
+   else: "")
+
+template body*(request: Caller): string = body(request[])
+
 proc withBody*(request: Caller, body: sink string): Caller =
-  ## The same request with different bytes for the legs. Only the body is new; the
-  ## rest of the request belongs to the transport and copying those fields is
-  ## cheap. `sink` is what keeps the body from being copied a second time on its
-  ## way into the ref: the caller builds it, the ref takes it.
+  ## The same request carrying different bytes for the legs. `sink` keeps the new body
+  ## from being copied again.
   new(result)
-  result.client = request.client
-  result.reqMethod = request.reqMethod
-  result.headers = request.headers
-  result.protocol = request.protocol
-  result.url = request.url
-  result.hostname = request.hostname
-  result.body = body
+  result[] = request[]
+  result.bodyOverride = body
+  result.hasOverride = true
 
 proc asCaller*(request: sink Request): Caller =
-  ## Takes the request off the routing frame and puts it behind one ref. `sink` is
-  ## the whole point: the body is moved into the ref instead of copied, so from the
-  ## transport's read to the last leg there is exactly one buffer.
+  ## Puts the request behind one ref. The body stays in the transport's buffer.
   new(result)
-  result.client = request.client
-  result.reqMethod = request.reqMethod
-  result.headers = request.headers
-  result.protocol = request.protocol
-  result.url = request.url
-  result.hostname = request.hostname
-  result.body = move request.body
+  result[] = request
 
 proc chatFacts*(body: string): ChatFacts =
   ## A body that does not parse, or whose root is not an object, reads as "the
@@ -2395,54 +2418,40 @@ proc scanStreamUsage(slice: string, tokensIn, tokensOut: var Option[int]) =
 
 # ----------------------------------------------------------- caller response ---
 
-proc reasonText(code: int): string =
-  case code
-  of 200: "OK"
-  of 201: "Created"
-  of 400: "Bad Request"
-  of 401: "Unauthorized"
-  of 403: "Forbidden"
-  of 404: "Not Found"
-  of 405: "Method Not Allowed"
-  of 409: "Conflict"
-  of 422: "Unprocessable Entity"
-  of 429: "Too Many Requests"
-  of 500: "Internal Server Error"
-  of 502: "Bad Gateway"
-  of 503: "Service Unavailable"
-  of 504: "Gateway Timeout"
-  else: "Status"
+proc headerValues*(headers: HttpHeaders, name: string): seq[string] =
+  ## Every value for one header name. A name can repeat, so a credential may be in any
+  ## of them.
+  for (key, value) in headers:
+    if cmpIgnoreCase(key, name) == 0:
+      result.add value
 
-proc buildHead(code: int, headers: seq[(string, string)]): string =
-  result = "HTTP/1.1 " & $code & " " & reasonText(code) & "\r\n"
-  for (name, value) in headers:
-    result.add name & ": " & value & "\r\n"
-  result.add "\r\n"
+proc newHttpHeaders*(): HttpHeaders = default(HttpHeaders)
 
-proc sendFull(client: AsyncSocket, code: int, contentType: string,
-              body: string): Future[void] {.async.} =
-  var headers = @[("Content-Type", contentType),
-                  ("Content-Length", $body.len)]
-  await client.send(buildHead(code, headers) & body)
+proc newHttpHeaders*(pairs: openArray[(string, string)]): HttpHeaders =
+  for (name, value) in pairs:
+    result[name] = value
 
-proc sendErrorBody(client: AsyncSocket, code: int,
-                   payload: string): Future[void] {.async.} =
-  await client.sendFull(code, "application/json", payload)
+proc respond*(request: Request | Caller, status: int,
+              headers: HttpHeaders, body: string): Future[void] {.async.} =
+  ## The one place a response leaves kori: the transport writes the status line, the
+  ## `Date` and the HEAD body strip. Callers pin `Content-Length`, which keeps HEAD
+  ## reporting the GET length and stops the transport from re-compressing. Async only
+  ## because every caller already awaits.
+  if request.wire != nil:
+    request.wire.respond(status, headers, body)
 
 proc sendFull(request: Request | Caller, code: int, contentType: string,
               body: string): Future[void] {.async.} =
-  ## Written for either side of the proxy door: a plain `Request` on the doors
-  ## whose body has its own, smaller cap, a `Caller` on the chat path. Nim does
-  ## not deref a `ref` to match a `Request` parameter, so the union is what lets
-  ## one signature serve both, and nothing below a door has to care which it got.
-  await request.client.sendFull(code, contentType, body)
+  ## Serves both the plain `Request` of the small doors and the `Caller` of the chat
+  ## path; Nim does not deref a ref to match a `Request` parameter.
+  var headers: HttpHeaders
+  headers["Content-Type"] = contentType
+  headers["Content-Length"] = $body.len
+  await request.respond(code, headers, body)
 
 proc sendErrorBody(request: Request | Caller, code: int,
                    payload: string): Future[void] {.async.} =
-  await request.client.sendErrorBody(code, payload)
-
-proc chunkFrame(data: string): string =
-  toHex(data.len).toLowerAscii() & "\r\n" & data & "\r\n"
+  await request.sendFull(code, "application/json", payload)
 
 proc sseErrorEvent(reason: string, message: string): string =
   "event: error\ndata: {\"error\":{\"type\":" & jsonEscape(reason) &
@@ -2464,18 +2473,15 @@ proc noLegEnabledBody(): string =
   "{\"error\":{\"type\":\"no_leg_enabled\",\"message\":" &
     jsonEscape("every provider is switched off in the gateway") & "}}"
 
-proc sendErrorBodyWithHeaders(client: AsyncSocket, code: int, payload: string,
-                              extra: seq[(string, string)]): Future[void] {.async.} =
-  var headers = @[("Content-Type", "application/json"),
-                  ("Content-Length", $payload.len),
-                  ("Cache-Control", "no-store")]
-  for pair in extra:
-    headers.add pair
-  await client.send(buildHead(code, headers) & payload)
-
 proc sendErrorBodyWithHeaders(request: Request | Caller, code: int, payload: string,
                               extra: seq[(string, string)]): Future[void] {.async.} =
-  await request.client.sendErrorBodyWithHeaders(code, payload, extra)
+  var headers: HttpHeaders
+  headers["Content-Type"] = "application/json"
+  headers["Content-Length"] = $payload.len
+  headers["Cache-Control"] = "no-store"
+  for pair in extra:
+    headers[pair[0]] = pair[1]
+  await request.respond(code, headers, payload)
 
 proc credentialRefreshBody(reason, detail: string): string =
   ## §4: the type is the reason token, so a caller can tell a credential problem
@@ -3094,12 +3100,13 @@ proc attemptLeg(gateway: Gateway, request: Caller, leg: Leg, bearer: string,
     # ---- a successful response: the request is bound to this leg ----
     let contentType = headerValue(headers, "content-type")
     if stream:
-      let outgoing =
+      let outgoingType =
         if contentType.len > 0: contentType else: "text/event-stream"
-      await request.client.send(buildHead(status, @[
-        ("Content-Type", outgoing),
-        ("Cache-Control", "no-cache"),
-        ("Transfer-Encoding", "chunked")]))
+      var streamHeaders: HttpHeaders
+      streamHeaders["Content-Type"] = outgoingType
+      streamHeaders["Cache-Control"] = "no-cache"
+      # The transport frames the chunks and writes the terminal `0\r\n\r\n`.
+      var callerStream = request.wire.startStream(status, streamHeaders)
       headersSent = true
       # The status the caller already has; the log must not report the 502 default
       # just because a write failed later.
@@ -3116,7 +3123,10 @@ proc attemptLeg(gateway: Gateway, request: Caller, leg: Leg, bearer: string,
           scanStreamUsage(slice.data, tokensIn, tokensOut)
           if slice.data.contains("[DONE]"):
             sawDone = true
-          await request.client.send(chunkFrame(slice.data))
+          if not callerStream.writeChunk(slice.data):
+            # False is the only signal the transport gives that the caller left.
+            aborted = true
+            break
         of rkEof:
           break
         of rkTruncated, rkTimeout, rkError:
@@ -3129,16 +3139,16 @@ proc attemptLeg(gateway: Gateway, request: Caller, leg: Leg, bearer: string,
       if aborted:
         # §5.3 R9: exactly one SSE error event, then the stream closes. No second
         # provider, ever, in this request.
-        await request.client.send(chunkFrame(
-          sseErrorEvent(TokenMidStreamAbort, "upstream stream ended after the first byte")))
-        await request.client.send("0\r\n\r\n")
+        callerStream.writeChunk(
+          sseErrorEvent(TokenMidStreamAbort, "upstream stream ended after the first byte"))
+        callerStream.finish()
         result.kind = akAborted
         result.status = status
         result.reason = TokenMidStreamAbort
         result.tokensIn = tokensIn
         result.tokensOut = tokensOut
         return
-      await request.client.send("0\r\n\r\n")
+      callerStream.finish()
       result.kind = akServed
       result.status = status
       result.tokensIn = tokensIn
@@ -4629,8 +4639,7 @@ proc respondJson(request: Request, status: HttpCode,
   # Declared here, not by `respond`: it would otherwise measure the empty HEAD
   # payload and answer `Content-Length: 0`, which is not the length a GET answers.
   headers["Content-Length"] = $body.len
-  let payload = if request.reqMethod == HttpHead: "" else: body
-  await request.respond(status, payload, headers)
+  await request.respond(int(status), headers, body)
 
 proc respondMethodNotAllowed(request: Request, allow = "GET"): Future[void] {.async.} =
   ## D11 point 4: the refusal names the methods the surface answers. A HEAD gets
@@ -4643,13 +4652,12 @@ proc respondMethodNotAllowed(request: Request, allow = "GET"): Future[void] {.as
   headers["Allow"] = allow
   let full = "{\"error\":{\"type\":\"method_not_allowed\",\"message\":" & $ %allow & "}}"
   headers["Content-Length"] = $full.len
-  let body = if request.reqMethod == HttpHead: "" else: full
-  await request.respond(Http405, body, headers)
+  await request.respond(int(Http405), headers, full)
 
 proc handleAdminLog(gateway: Gateway,
                     request: Request): Future[void] {.async.} =
   ## §5.2. A malformed value is a 400 with the parameter's name and no file read.
-  let params = parseQuery(request.url.query)
+  let params = parseQuery(request.query)
   var offset = 0
   var limit = 50
   var filter = LogFilter(stream: -1)
@@ -4817,8 +4825,8 @@ proc constantTimeEquals*(actual, supplied: string): bool =
 proc bearerValue*(request: Request): string =
   ## The `Bearer` scheme only, case-insensitive, and the whole remaining value is
   ## the credential: a token with a space in it stays intact.
-  let values = request.headers.getOrDefault("Authorization")
-  for value in seq[string](values):
+  let values = headerValues(request.headers, "Authorization")
+  for value in values:
     let trimmed = value.strip()
     if trimmed.len > 7 and trimmed[0 ..< 7].toLowerAscii() == "bearer ":
       return trimmed[7 .. ^1].strip()
@@ -4826,8 +4834,8 @@ proc bearerValue*(request: Request): string =
 proc sessionCookieValue*(request: Request): string =
   ## The first `kori_admin` the request carries. A malformed pair is skipped, not
   ## rejected: the gate only ever needs one usable credential.
-  let values = request.headers.getOrDefault("Cookie")
-  for value in seq[string](values):
+  let values = headerValues(request.headers, "Cookie")
+  for value in values:
     for part in value.split(';'):
       let pair = part.strip()
       let eq = pair.find('=')
@@ -4844,8 +4852,8 @@ const TooManyLoginsBody* =
 proc acceptsHtml*(request: Request): bool =
   ## Explicit only. `curl` sends `*/*` by default, and a wildcard is not a request
   ## for a page: a script gets the 401 that says why, a browser gets the form.
-  let values = request.headers.getOrDefault("Accept")
-  for value in seq[string](values):
+  let values = headerValues(request.headers, "Accept")
+  for value in values:
     for part in value.split(','):
       let media = part.split(';')[0].strip().toLowerAscii()
       if media == "text/html" or media == "application/xhtml+xml":
@@ -4909,7 +4917,7 @@ proc readAdminWriteToken*(): Option[string] =
 proc headerIs*(request: Request, name, want: string): bool =
   ## Exact, case-insensitive header *name* (the table already is), exact value.
   ## Used for the one non-simple header a cookie write must carry (DEC-27).
-  for value in seq[string](request.headers.getOrDefault(name)):
+  for value in headerValues(request.headers, name):
     if value.strip() == want:
       return true
   false
@@ -5011,13 +5019,12 @@ proc respondGateDenied*(request: Request, page: bool): Future[void] {.async.} =
   headers["Cache-Control"] = "no-store"
   if page and acceptsHtml(request):
     headers["Location"] = "/login.html"
-    await request.respond(Http302, "", headers)
+    await request.respond(int(Http302), headers, "")
     return
   headers["Content-Type"] = "application/json"
   let full = adminDeniedBody()
   headers["Content-Length"] = $full.len
-  let body = if request.reqMethod == HttpHead: "" else: full
-  await request.respond(Http401, body, headers)
+  await request.respond(int(Http401), headers, full)
 
 proc respondGateMissing*(request: Request): Future[void] {.async.} =
   ## Contract 2: a gateway with no token proves nothing about having one, so the
@@ -5354,7 +5361,7 @@ proc handleSessionLogin(gateway: Gateway,
   ## Caddy every request arrives from one address, and it used to be checked
   ## before the comparison, which let anyone lock the owner out of the dashboard
   ## with five wrong tokens every five minutes (SEC-3).
-  if request.reqMethod != HttpPost:
+  if request.httpMethod != "POST":
     await respondMethodNotAllowed(request, allow = "POST")
     return
   let token = readAdminToken()
@@ -5399,7 +5406,7 @@ proc handleSessionLogin(gateway: Gateway,
     let ttl = if scope == asWrite: AdminWriteSessionTtlS else: AdminSessionTtlS
     headers["Set-Cookie"] = sessionCookie(sessionId.get, int(ttl))
     headers["Cache-Control"] = "no-store"
-    await request.respond(Http204, "", headers)
+    await request.respond(int(Http204), headers, "")
     return
   # A failed attempt: over the limit it is a 429 and the list is not appended to
   # (that is what keeps the window a window), under it the failure is recorded.
@@ -5413,7 +5420,7 @@ proc handleSessionLogout(gateway: Gateway,
                          request: Request): Future[void] {.async.} =
   ## Idempotent on purpose: an unknown or absent cookie still drops nothing and
   ## still clears the browser's copy, so a stale tab logs out in one click.
-  if request.reqMethod != HttpPost:
+  if request.httpMethod != "POST":
     await respondMethodNotAllowed(request, allow = "POST")
     return
   let id = sessionCookieValue(request)
@@ -5422,7 +5429,7 @@ proc handleSessionLogout(gateway: Gateway,
   var headers = newHttpHeaders()
   headers["Set-Cookie"] = sessionCookie("", 0)
   headers["Cache-Control"] = "no-store"
-  await request.respond(Http204, "", headers)
+  await request.respond(int(Http204), headers, "")
 
 
 proc handleStatic(gateway: Gateway,
@@ -5433,11 +5440,11 @@ proc handleStatic(gateway: Gateway,
   ## there is no prefix rule, no index fallback and no way for a path outside the
   ## table to reach a file. Nothing here touches the filesystem, so a traversal
   ## attempt is just a key that is not present.
-  if request.reqMethod notin {HttpGet, HttpHead}:
+  if request.httpMethod notin ["GET", "HEAD"]:
     await respondMethodNotAllowed(request, allow = "GET, HEAD")
     return
 
-  let path = resolveStaticPath(request.url.path)
+  let path = resolveStaticPath(request.path)
   if not gateway.staticFiles.hasKey(path):
     await respondJson(request, Http404, notFoundBody())
     return
@@ -5452,29 +5459,29 @@ proc handleStatic(gateway: Gateway,
     of agOk: discard
 
   let entry = gateway.staticFiles[path]
-  var headers = @[("Content-Type", entry.contentType),
-                  ("Content-Length", $entry.body.len),
-                  ("Cache-Control", cacheControlFor(path)),
-                  ("X-Content-Type-Options", "nosniff")]
+  var headers: HttpHeaders
+  headers["Content-Type"] = entry.contentType
+  headers["Content-Length"] = $entry.body.len
+  headers["Cache-Control"] = cacheControlFor(path)
+  headers["X-Content-Type-Options"] = "nosniff"
   # A HEAD gets the same headers and no body; the length is the body's.
-  let payload = if request.reqMethod == HttpHead: "" else: entry.body
-  await request.client.send(buildHead(200, headers) & payload)
+  await request.respond(200, headers, entry.body)
 
 proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async.} =
   ## `sink` so the two proxy doors can take the caller's body away with a move
   ## instead of a copy. Everything else on this surface reads the request and
   ## answers with a small body of its own, so a plain `Request` is what those
   ## doors keep.
-  let path = request.url.path
+  let path = request.path
   if path == "/healthz":
-    if request.reqMethod notin {HttpGet, HttpHead}:
+    if request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request, allow = "GET, HEAD")
     else:
       # P1: `?deep` is one variant of the health path, not a second path, and it
       # answers from router state without dialling a leg. Presence is what asks
       # for it: `?deep`, `?deep=1` and `?deep=true` are the same request, and only
       # an explicit false keeps the shallow body.
-      let deep = queryValue(parseQuery(request.url.query), "deep")
+      let deep = queryValue(parseQuery(request.query), "deep")
       if deep.isSome and deep.get.toLowerAscii() notin ["0", "false", "no"]:
         # DEC-20 §4: the shallow body is the deploy gate and stays open, because a
         # rollback probe must not need a secret. `?deep` names legs, states and
@@ -5487,7 +5494,7 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
         await respondJson(request, Http200, healthzJson())
   elif path == "/v1/models":
     # P0: the model list. GET and HEAD, like every other read-only surface.
-    if request.reqMethod notin {HttpGet, HttpHead}:
+    if request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request, allow = "GET, HEAD")
     else:
       await respondJson(request, Http200, gateway.modelsJson())
@@ -5498,7 +5505,7 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
   elif path == "/metrics":
     # Prometheus scrapes a GET and nothing else. Text format, `prometheus` type
     # version 0.0.4, which every scraper in use reads.
-    if request.reqMethod notin {HttpGet, HttpHead}:
+    if request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request, allow = "GET, HEAD")
     else:
       case gateway.adminGate(request)
@@ -5506,17 +5513,17 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
       of agDenied: await respondGateDenied(request, page = false)
       of agOk:
         let body = gateway.metricsText()
-        let headers = @[("Content-Type", "text/plain; version=0.0.4; charset=utf-8"),
-                        ("Cache-Control", "no-store"),
-                        ("X-Content-Type-Options", "nosniff"),
-                        ("Content-Length", $body.len)]
+        var headers: HttpHeaders
+        headers["Content-Type"] = "text/plain; version=0.0.4; charset=utf-8"
+        headers["Cache-Control"] = "no-store"
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers["Content-Length"] = $body.len
         # A HEAD gets the same headers and no body, like every other read surface.
-        let payload = if request.reqMethod == HttpHead: "" else: body
-        await request.client.send(buildHead(200, headers) & payload)
+        await request.respond(200, headers, body)
   elif path == "/admin/overrides":
     # DEC-27. The one write on the admin surface. Its own gate, its own method,
     # and a 405 that names PUT for everything else.
-    if request.reqMethod != HttpPut:
+    if request.httpMethod != "PUT":
       await respondMethodNotAllowed(request, allow = "PUT")
     else:
       await gateway.handleAdminOverrides(request)
@@ -5524,7 +5531,7 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
     # D11 point 4: any method but GET or HEAD under /admin/ is a 405 that names
     # GET, with no upstream dial and no state change. An unknown path under
     # /admin/ is a 404, so nothing else can grow there unnoticed.
-    if request.reqMethod notin {HttpGet, HttpHead}:
+    if request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request)
     else:
       case gateway.adminGate(request)
@@ -5540,7 +5547,7 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
         else:
           await respondJson(request, Http404, notFoundBody())
   elif path == "/v1/chat/completions":
-    if request.reqMethod != HttpPost:
+    if request.httpMethod != "POST":
       await respondMethodNotAllowed(request, allow = "POST")
     else:
       # The caller's body leaves this frame once, by move, and every hop below
@@ -5552,7 +5559,7 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
     # binary did not gain an endpoint because a caller asked for one.
     if gateway.cfg.systemone.len == 0:
       await respondJson(request, Http404, notFoundBody())
-    elif request.reqMethod != HttpPost:
+    elif request.httpMethod != "POST":
       await respondMethodNotAllowed(request, allow = "POST")
     else:
       await gateway.handleSystemone(asCaller(request))
@@ -5563,21 +5570,16 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
 
 proc dispatch*(gateway: Gateway, request: sink Request): Future[void] {.async.} =
   ## Every client request passes here, so a shutdown knows how much is still in
-  ## flight without asking the HTTP layer.
+  ## flight without asking the transport. `inFlight` is touched only on the
+  ## dispatcher thread: the drain, SIGHUP's "wait for zero" and the admin surfaces
+  ## all run there, so no lock is needed.
   ##
-  ## `sink` on purpose: the caller's body is the one buffer this process must not
-  ## duplicate, and the two proxy doors take it from here with a move.
+  ## `sink` on purpose: the routing frame may take the request over, and the two
+  ## proxy doors then hand it down as one `Caller` instead of a copy per hop.
   inc gateway.inFlight
   try:
-    # DEC-24. The listener hands us a socket the HTTP layer accepted, and neither
-    # `asynchttpserver` nor the OS enables NoDelay by default. Every response kori
-    # sends is one head plus one body, so Nagle only ever adds a wait here. The
-    # syscall is per request on a keep-alive connection and costs microseconds
-    # against a completion measured in seconds.
-    try:
-      request.client.setSockOpt(OptNoDelay, true, level = IPPROTO_TCP.cint)
-    except CatchableError:
-      discard
+    # DEC-24 is the transport's now: qummy opens every accepted socket with
+    # TCP_NODELAY already set, so a response never waits on Nagle.
     await gateway.routeRequest(request)
   finally:
     dec gateway.inFlight
@@ -5707,34 +5709,172 @@ proc stopSignalName*(signalNumber: cint): string =
   of 15: "SIGTERM"
   else: "signal " & $int(signalNumber)
 
-proc drainAndExit*(gateway: Gateway, server: AsyncHttpServer) =
-  ## Close the listener, let what is already in flight finish inside
-  ## ShutdownDrainMs, then exit: 0 when everything drained, 75 when the ceiling
-  ## was reached with work still in flight. Either way one line at each end, and
-  ## the second line never claims a drain that did not happen.
+type
+  Job = object
+    wire: QummyRequest
+    done: ptr Channel[bool]
+
+  ServeArgs = object
+    server: Server
+    port: int
+    address: string
+
+var
+  ## Unbounded: the transport's task queue is the bound, and a request here is
+  ## already counted against it.
+  jobQueue: Channel[Job]
+  dispatchGateway: Gateway
+  dispatchServer: Server
+  ## -1 until `drain` decides a stop; read by `main` after `serve`.
+  shutdownCode {.volatile.}: int = -1
+  ## Written by the `serve` thread, read after `joinThread`, which is why a plain
+  ## `string` is safe.
+  serveFailure: string
+
+# --------------------------------------------------------------- dispatcher ---
+#
+# The transport frees a request when its handler returns, and kori's async code wants
+# one thread to own the gateway. So the worker hands the request over and parks, one
+# dispatcher thread serves it, and the worker is released after the answer is queued.
+# Measured: ten concurrent 1 s requests finish in 1.02 s, SSE included.
+
+proc rawQuery(uri: string): string =
+  ## The query as the caller wrote it. The transport decodes the path but keeps the
+  ## target raw, and `parseQuery` decodes, so a decoded string here would decode twice.
+  let mark = uri.find('?')
+  if mark < 0:
+    return ""
+  result = uri[mark + 1 .. ^1]
+  let fragment = result.find('#')
+  if fragment >= 0:
+    result.setLen(fragment)
+
+proc ownString(value: string): string =
+  ## A private copy of a transport string. Payloads are refcounted and the worker frees
+  ## the transport's copy when the request is released, so sharing one would put its
+  ## count on two threads. Only paths, methods and header values go through here.
+  result = newString(value.len)
+  if value.len > 0:
+    copyMem(result[0].addr, value[0].unsafeAddr, value.len)
+
+proc ownHeaders(headers: HttpHeaders): HttpHeaders =
+  for (name, value) in headers:
+    result.add (ownString(name), ownString(value))
+
+proc fromWire(wire: QummyRequest): Request =
+  ## The transport's request as the router sees it. Small strings are copied once. The
+  ## body is not: `body` reads it out of `wire`, which stays alive for this call.
+  result.wire = wire
+  result.httpMethod = ownString(wire.httpMethod)
+  result.path = ownString(wire.path)
+  result.query = rawQuery(wire.uri)
+  result.headers = ownHeaders(wire.headers)
+
+proc runJob(gateway: Gateway, job: Job) {.async.} =
+  ## One request on the dispatcher's loop, running kori's async code unchanged.
+  ## `finally` releases the parked worker even when the dispatch raised.
+  try:
+    await gateway.dispatch(fromWire(job.wire))
+  except Exception as error:
+    # `Exception`, not `CatchableError`: one request's Defect must not take down the
+    # thread serving the rest. With nothing written, the transport answers 500.
+    stderr.writeLine("kori: request failed after handoff: " & error.msg)
+  finally:
+    job.done[].send(true)
+
+proc drain(gateway: Gateway) {.async.} =
+  ## Stop accepting, finish what is in flight inside ShutdownDrainMs, then set the exit
+  ## code: 0 drained, 75 at the ceiling with work left.
+  ##
+  ## `close` first: it stops accepting and starts the transport's drain, which holds the
+  ## connections and flushes queued bytes but does not run the async work behind them,
+  ## so this loop keeps serving the jobs already handed over.
   let started = epochTime()
   let draining = gateway.inFlight
   stderr.writeLine("kori: " & stopSignalName(stopSignalNumber) &
                    " received, listener closed, draining " & $draining &
                    " in-flight connection(s)")
-  server.close()
-  while gateway.inFlight > 0 and
-        (epochTime() - started) * 1000.0 < ShutdownDrainMs.float:
-    waitFor sleepAsync(ShutdownPollMs)
+  if dispatchServer != nil:
+    dispatchServer.close()
+  # Two quiet polls, not one: a worker dispatched just before `close` may still be on
+  # its way to the queue.
+  var idlePolls = 0
+  while (epochTime() - started) * 1000.0 < ShutdownDrainMs.float and idlePolls < 2:
+    var served = false
+    while true:
+      let next = tryRecv(jobQueue)
+      if not next.dataAvailable:
+        break
+      served = true
+      await runJob(gateway, next.msg)
+    if served:
+      idlePolls = 0
+      continue
+    idlePolls = if gateway.inFlight == 0: idlePolls + 1 else: 0
+    await sleepAsync(ShutdownPollMs)
   let elapsedMs = int((epochTime() - started) * 1000.0)
   let remaining = gateway.inFlight
   if remaining > 0:
-    # 75 is deliberately not in RestartPreventExitStatus: the service comes back on
-    # its own and the journal keeps the one line that says the drain was cut short.
-    # A silent exit 0 here would make every drain proof meaningless.
+    # 75 is not in RestartPreventExitStatus: the service comes back on its own and the
+    # journal keeps the line saying the drain was cut short.
     stderr.writeLine("kori: shutdown complete, drained " &
                      $(draining - remaining) & " of " & $draining &
                      " connection(s) in " & $elapsedMs & " ms, " & $remaining &
                      " still in flight at the " & $ShutdownDrainMs & " ms ceiling")
-    quit(75)
-  stderr.writeLine("kori: shutdown complete, drained " & $draining &
-                   " connection(s) in " & $elapsedMs & " ms, exit 0")
-  quit(0)
+    shutdownCode = 75
+  else:
+    stderr.writeLine("kori: shutdown complete, drained " & $draining &
+                     " connection(s) in " & $elapsedMs & " ms, exit 0")
+    shutdownCode = 0
+
+proc transportHandler(wire: QummyRequest) {.gcsafe.} =
+  ## Runs on a worker thread. Returns only after the dispatcher has queued the whole
+  ## answer; earlier would let the transport free a request still being read.
+  {.gcsafe.}:
+    var done: Channel[bool]
+    done.open()
+    jobQueue.send(Job(wire: wire, done: addr done))
+    discard done.recv()
+    done.close()
+
+proc dispatcherLoop() {.async.} =
+  ## The only thread that touches `Gateway`. It serves queued requests, applies a
+  ## SIGHUP reload between them, and decides the shutdown.
+  while shutdownCode < 0:
+    var received = false
+    while true:
+      let next = tryRecv(jobQueue)
+      if not next.dataAvailable:
+        break
+      received = true
+      asyncCheck runJob(dispatchGateway, next.msg)
+    # A reload swaps the leg list and a request mid-walk holds indices into the old
+    # one, so it waits for the last request. A long stream delays it, which is fine:
+    # no request is ever pointed at another leg's state.
+    if reloadRequested and dispatchGateway.inFlight == 0:
+      reloadRequested = false
+      discard dispatchGateway.reloadConfig()
+    if stopSignalNumber != 0:
+      await drain(dispatchGateway)
+      return
+    # One millisecond after a handoff, so a burst drains in a tick or two; the slow
+    # tick otherwise, so a long stream does not spin the loop.
+    await sleepAsync(if received: 1 else: ShutdownPollMs)
+
+proc dispatcherProc() {.thread.} =
+  ## `cast(gcsafe)` because this is the only thread that touches the gateway; workers
+  ## reach it through `jobQueue`, a Channel.
+  {.cast(gcsafe).}:
+    waitFor dispatcherLoop()
+
+proc serveProc(args: ServeArgs) {.thread.} =
+  ## `serve` runs the main reactor on its caller and returns once `close` drained it.
+  ## `serveFailure` is written here and read after `joinThread`.
+  try:
+    args.server.serve(Port(args.port), args.address)
+  except QummyError as error:
+    {.cast(gcsafe).}:
+      serveFailure = error.msg
 
 # ---------------------------------------------------------------------- main ---
 
@@ -5786,38 +5926,42 @@ proc main() =
                    gateway.listenAddr & ", log " & cfg.logPath)
 
   installStopHandlers()
-  let server = newAsyncHttpServer(maxBody = MaxRequestBytes,
-                                  readTimeout = ReadTimeoutMs)
-  let handler = proc (request: Request): Future[void] {.gcsafe.} =
-    # A plain proc, not `{.async.}`: an async frame would copy the whole body
-    # into its closure before `dispatch` ever saw it. Here the request is handed
-    # on and moved, one buffer from the socket read to the leg.
-    gateway.dispatch(request)
-  let serving = server.serve(Port(cfg.listenPort), handler, cfg.listenHost)
-  # serve() ends only when the listener does: during a shutdown its accept fails
-  # on the closed socket, and that error is read here so the way out is not an
-  # unhandled future failure.
-  serving.addCallback(proc (future: Future[void]) {.gcsafe.} =
-    if future.failed:
-      try:
-        future.read()
-      except CatchableError:
-        discard)
-  while not serving.finished and stopSignalNumber == 0:
-    # A reload swaps the leg list, and a request mid-walk holds indices into the
-    # list it started with. The swap therefore waits for the last request to
-    # finish; the flag stays raised and this loop retries every poll. A stream
-    # running for minutes delays the reload, which is the honest trade: no
-    # in-flight request is ever cut or pointed at another leg's state.
-    if reloadRequested and gateway.inFlight == 0:
-      reloadRequested = false
-      discard gateway.reloadConfig()
-    waitFor sleepAsync(ShutdownPollMs)
+
+  # The transport first, so a signal that arrives during startup finds a server to
+  # close instead of a half-built one.
+  jobQueue.open()
+  dispatchGateway = gateway
+  dispatchServer = newServer(transportHandler, config = serverConfig(
+    workerThreads = WorkerThreads,
+    maxBodyLen = MaxRequestBytes,
+    maxHeadersLen = MaxHeaderBytes,
+    maxQueuedTasks = MaxQueuedRequests,
+    headerTimeout = ReadTimeoutMs.float / 1000.0,
+    bodyTimeout = BodyTimeoutS,
+    idleTimeout = IdleTimeoutS,
+    writeTimeout = WriteTimeoutS,
+    shutdownDrainTimeout = TransportDrainS))
+
+  var dispatcher: Thread[void]
+  createThread(dispatcher, dispatcherProc)
+  var serving: Thread[ServeArgs]
+  createThread(serving, serveProc,
+               ServeArgs(server: dispatchServer, port: cfg.listenPort,
+                         address: cfg.listenHost))
+  # `serve` returns only after the server drained and tore itself down, so nothing else
+  # holds the gateway or the reactor past this point.
+  joinThread(serving)
   if stopSignalNumber == 0:
-    # The listener died on its own; surface it exactly as waitFor used to.
-    serving.read()
-    quit(0)
-  drainAndExit(gateway, server)
+    # No stop signal: the listener died on its own (a lost bind race, a reactor
+    # fault), so this is a failure and the reason is the only useful output.
+    stderr.writeLine("kori: " &
+                     (if serveFailure.len > 0: serveFailure
+                      else: "the listener stopped without a stop signal"))
+    quit(1)
+  # `drain` owns the exit code and both log lines; it may still be writing the second
+  # one when the transport's drain ends, so join it before `quit`.
+  joinThread(dispatcher)
+  quit(max(shutdownCode, 0))
 
 when isMainModule:
   main()

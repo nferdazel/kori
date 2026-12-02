@@ -4,6 +4,10 @@ nimcache/
 /apps/api/src/kori
 /out/
 
+# Working notes that are not part of the published tree: the plan and the
+# techspec for the transport migration, plus anything else written under it.
+docs/internal/
+
 # apps/web/dist is committed on purpose: the CI drift check compares it against a fresh
 # `vite build`, and a plain `nim c` embeds it without needing node.
 

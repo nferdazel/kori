@@ -657,6 +657,11 @@ per request on a keep-alive connection, which is microseconds against a completi
 seconds. Nagle's coalescing was never buying anything here: kori writes one head and one body, and
 it uses no pipelined small writes on a connection it wants to be fast on.
 
+**Amended 2026-12-02 (transport migration).** The client half of this is the transport's now. kori
+serves through qummy, which opens every accepted socket with `tcpNoDelay = true`, so `dispatch()` no
+longer sets `OptNoDelay` and the reason above ("`asynchttpserver` creates that socket itself and
+offers no hook") no longer applies. The upstream half is unchanged: `dial()` still sets it.
+
 ## DEC-25 — jev is a System One leg on the plan that already pays for it, and never a chat leg
 
 **Status:** accepted 2026-11-25.

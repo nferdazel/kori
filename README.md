@@ -411,6 +411,7 @@ Nim 2.4.2 is the version CI pins. The binary needs OpenSSL headers at build time
 ### Quickstart
 
 ```sh
+nimble install -d -y   # resolves the git-tagged transport package
 nim c -d:release --mm:orc --threads:on --hints:off -o:apps/api/src/kori apps/api/src/kori.nim
 ./apps/api/src/kori --config ~/.config/kori/kori.json --port 4021 --log /tmp/kori.jsonl
 ```

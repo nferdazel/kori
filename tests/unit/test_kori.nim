@@ -4,8 +4,6 @@
 
 import std/[hashes, json, options, os, posix, sequtils, strutils, tables, times]
 
-import std/asynchttpserver
-
 import "../../apps/api/src/kori"
 import "../../apps/api/src/generated/static_files"
 
@@ -1544,11 +1542,10 @@ block:
 block:
   # Bearer parsing. The scheme is case-insensitive; the credential is everything
   # after it, so a token containing a space survives.
+  # A request with no transport behind it. The gate only ever reads headers and the
+  # method, and both are plain fields; `wire` stays nil and nothing here answers.
   proc withHeaders(pairs: openArray[(string, string)]): Request =
-    var headers = newHttpHeaders()
-    for (name, value) in pairs:
-      headers[name] = value
-    Request(reqMethod: HttpGet, headers: headers)
+    Request(httpMethod: "GET", headers: newHttpHeaders(pairs))
   check "a bearer is parsed",
     withHeaders([("Authorization", "Bearer tok")]).bearerValue() == "tok"
   check "the scheme is case-insensitive",
@@ -1618,7 +1615,7 @@ block:
   gateway.sessions[second.get] =
     AdminSession(expiresAt: epochTime() - 1, scope: asRead,
                  tokenHash: hash("gate-token"))
-  let probe = Request(reqMethod: HttpGet,
+  let probe = Request(httpMethod: "GET",
                       headers: newHttpHeaders([("Cookie",
                         AdminCookieName & "=" & second.get)]))
   let file = scratch / "gate.token"
@@ -1630,15 +1627,15 @@ block:
 
   # A live cookie is the credential; the same request with a wrong bearer and no
   # cookie is not.
-  let liveCookie = Request(reqMethod: HttpGet,
+  let liveCookie = Request(httpMethod: "GET",
                            headers: newHttpHeaders([("Cookie",
                              AdminCookieName & "=" & first.get)]))
   check "a live cookie opens the gate", gateway.adminGate(liveCookie) == agOk
-  let wrongBearer = Request(reqMethod: HttpGet,
+  let wrongBearer = Request(httpMethod: "GET",
                             headers: newHttpHeaders([("Authorization",
                               "Bearer not-the-token")]))
   check "a wrong bearer is denied", gateway.adminGate(wrongBearer) == agDenied
-  let rightBearer = Request(reqMethod: HttpGet,
+  let rightBearer = Request(httpMethod: "GET",
                             headers: newHttpHeaders([("Authorization",
                               "Bearer gate-token")]))
   check "the right bearer opens the gate", gateway.adminGate(rightBearer) == agOk
@@ -1648,7 +1645,7 @@ block:
   let writeTokenFile = scratch / "gate-write.token"
   putEnv(AdminWriteTokenEnv, writeTokenFile)
   writeFile(writeTokenFile, "write-token\n")
-  let writeBearer = Request(reqMethod: HttpGet,
+  let writeBearer = Request(httpMethod: "GET",
                             headers: newHttpHeaders([("Authorization",
                               "Bearer write-token")]))
   check "the write bearer opens the read gate",
