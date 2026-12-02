@@ -9,6 +9,11 @@ import std/strutils
 
 switch("define", "ssl")
 
+# qummy will not compile without an ORC memory manager and thread support. Set here, not only
+# in ./task and the Dockerfile, so CI's bare `nim check` sees the same program as a release build.
+switch("mm", "orc")
+switch("threads", "on")
+
 # /healthz and the startup line report this. Precedence: KORI_REVISION from the
 # environment, then git when the repo is present, then the "dev" default when
 # neither says anything, so the value is never invented. The environment wins

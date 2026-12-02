@@ -3,6 +3,9 @@
 # never from a repository that happens to sit next to the Dockerfile. The rest is local
 # scratch that must not travel into a layer.
 .git
+# Written by `nimble develop`: absolute paths from a developer machine, plus --noNimblePath.
+nimble.paths
+nimble.develop
 node_modules
 apps/web/node_modules
 mcp-results/
