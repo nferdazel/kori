@@ -11,6 +11,8 @@ this one, is the answer to "what is live".
 
 ## [Unreleased]
 
+## [0.10.10] - 2026-12-02
+
 ### Fixed
 
 - A chat body is no longer copied once per `{.async.}` frame on its way to the leg. `Request` is a
