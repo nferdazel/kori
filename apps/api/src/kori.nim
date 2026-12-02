@@ -67,12 +67,13 @@ const
   ## restart, and it stays inside the memory the unit gives this process.
   ##
   ## The number has to be read together with `MemoryMax`: reading a body and
-  ## forwarding it costs ~15x its size in RSS on the production binary (measured
-  ## on qouver1 over 1 to 7 MiB, linear, and the pages are not returned to the OS
-  ## afterwards), so 16 MiB is ~240 MB of peak, and `ops/systemd/kori-api.container`
-  ## carries the 1G ceiling that keeps two of those from being an OOM kill. Raising
-  ## this without that ceiling is how the old 32 MiB cap turned one 30 MiB login
-  ## body into ~190 MB of RSS against a 512M budget (SEC-1).
+  ## forwarding it cost ~15x its size in RSS on the production binary before the
+  ## per-frame copies were removed (measured on qouver1 over 1 to 7 MiB, linear,
+  ## and the pages are not returned to the OS afterwards); with one body buffer it
+  ## is ~10x, so 16 MiB is ~160 MB of peak, and `ops/systemd/kori-api.container`
+  ## carries the 1G ceiling that keeps several of those in flight from being an OOM
+  ## kill. Raising this without that ceiling is how the old 32 MiB cap turned one
+  ## 30 MiB login body into ~190 MB of RSS against a 512M budget (SEC-1).
   MaxRequestBytes* = 16_777_216
   MaxHeaderBytes = 65_536
   ## Bounds the *answer* read from an upstream, not a caller's body.
@@ -2038,6 +2039,78 @@ proc isSuccessStatus(status: int): bool =
 
 # ------------------------------------------------------------- request body ---
 
+type
+  # The client's request, held once for the whole call. `Request` is a value type
+  # holding `body: string`, and an `{.async.}` proc keeps its parameters in the
+  # closure behind the future it returns, so handing the request down the chat path
+  # copied the whole body at every frame (measured on qouver1: +8.65 MB per hop for
+  # an 8.58 MB body, five hops deep). One ref carries the same request with no
+  # per-frame copy; `asCaller` moves the body into it, so the only body buffers left
+  # are the transport's own read and write.
+  #
+  # Handlers that cap their body (login, admin overrides) still take a plain
+  # `Request`, so their copy is bounded by that cap and not by `MaxRequestBytes`.
+  Caller* = ref Request
+
+  ChatFacts* = object
+    ## The three top-level scalars the walk needs before a leg is dialled: the model
+    ## name, the effort dial and whether the caller asked for a stream. One parse
+    ## answers all three; the three separate `parseJson` calls this replaces built
+    ## the same tree three times (71 ms against 22 ms on an 8.58 MB body).
+    model*: string
+    effort*: string
+    stream*: bool
+
+proc withBody*(request: Caller, body: sink string): Caller =
+  ## The same request with different bytes for the legs. Only the body is new; the
+  ## rest of the request belongs to the transport and copying those fields is
+  ## cheap. `sink` is what keeps the body from being copied a second time on its
+  ## way into the ref: the caller builds it, the ref takes it.
+  new(result)
+  result.client = request.client
+  result.reqMethod = request.reqMethod
+  result.headers = request.headers
+  result.protocol = request.protocol
+  result.url = request.url
+  result.hostname = request.hostname
+  result.body = body
+
+proc asCaller*(request: sink Request): Caller =
+  ## Takes the request off the routing frame and puts it behind one ref. `sink` is
+  ## the whole point: the body is moved into the ref instead of copied, so from the
+  ## transport's read to the last leg there is exactly one buffer.
+  new(result)
+  result.client = request.client
+  result.reqMethod = request.reqMethod
+  result.headers = request.headers
+  result.protocol = request.protocol
+  result.url = request.url
+  result.hostname = request.hostname
+  result.body = move request.body
+
+proc chatFacts*(body: string): ChatFacts =
+  ## A body that does not parse, or whose root is not an object, reads as "the
+  ## caller named nothing": same answer the three per-field parses gave.
+  try:
+    let node = parseJson(body)
+    if node.kind == JObject:
+      let model = node{"model"}
+      if model != nil and model.kind == JString:
+        result.model = model.getStr()
+      let effort = node{"reasoning_effort"}
+      if effort != nil and effort.kind == JString:
+        result.effort = effort.getStr()
+      let stream = node{"stream"}
+      if stream != nil and stream.kind == JBool:
+        result.stream = stream.getBool()
+  except CatchableError:
+    discard
+
+proc needsIncludeUsage*(body: string): bool =
+  ## R10: the key is added only when the caller sent none and there is an object to
+  ## add it to. Asked first, so a request that already carries it is never copied.
+  not body.contains("\"stream_options\"") and body.find('{') >= 0
+
 proc injectIncludeUsage*(body: string): string =
   ## R10: kori sets `stream_options.include_usage` when the caller did not. The
   ## edit is textual and touches nothing else, so the rest of the caller's bytes
@@ -2177,15 +2250,7 @@ proc rewriteModel*(body, model: string): string =
 proc requestEffort*(body: string): string =
   ## The caller's top-level `reasoning_effort` string, or "" when the body has
   ## none. A parse, not a rewrite: nothing here has to keep the caller's bytes.
-  try:
-    let node = parseJson(body)
-    if node.kind == JObject:
-      let effort = node{"reasoning_effort"}
-      if effort != nil and effort.kind == JString:
-        return effort.getStr()
-  except CatchableError:
-    discard
-  ""
+  chatFacts(body).effort
 
 type EffortDecision* = object
   ## What one leg should do with the caller's effort. `skip` means the leg cannot
@@ -2241,15 +2306,7 @@ proc countsTowardAvailability*(availability: bool, effortStop: bool): bool =
 proc requestModel*(body: string): string =
   ## The caller's top-level `model` string, or "" when the body has none. A parse,
   ## not a rewrite: nothing here has to keep the caller's bytes.
-  try:
-    let node = parseJson(body)
-    if node.kind == JObject:
-      let model = node{"model"}
-      if model != nil and model.kind == JString:
-        return model.getStr()
-  except CatchableError:
-    discard
-  ""
+  chatFacts(body).model
 
 proc aliasOf*(model: string): Option[string] =
   ## `kori/<alias>` names a gateway alias; any other name is a provider id that is
@@ -2303,15 +2360,7 @@ proc aliasTooLongBody*(): string =
     "\",\"message\":\"model alias is longer than " & $MaxAliasBytes & " bytes\"}}"
 
 proc wantsStream*(body: string): bool =
-  try:
-    let node = parseJson(body)
-    if node.kind == JObject:
-      let stream = node{"stream"}
-      if stream != nil and stream.kind == JBool:
-        return stream.getBool()
-  except CatchableError:
-    discard
-  false
+  chatFacts(body).stream
 
 proc usageTokens*(body: string): (Option[int], Option[int]) =
   ## Provider-reported only. A provider that reports nothing gets null, never 0
@@ -2370,14 +2419,27 @@ proc buildHead(code: int, headers: seq[(string, string)]): string =
     result.add name & ": " & value & "\r\n"
   result.add "\r\n"
 
-proc sendFull(request: Request, code: int, contentType: string,
+proc sendFull(client: AsyncSocket, code: int, contentType: string,
               body: string): Future[void] {.async.} =
   var headers = @[("Content-Type", contentType),
                   ("Content-Length", $body.len)]
-  await request.client.send(buildHead(code, headers) & body)
+  await client.send(buildHead(code, headers) & body)
 
-proc sendErrorBody(request: Request, code: int, payload: string): Future[void] {.async.} =
-  await request.sendFull(code, "application/json", payload)
+proc sendErrorBody(client: AsyncSocket, code: int,
+                   payload: string): Future[void] {.async.} =
+  await client.sendFull(code, "application/json", payload)
+
+proc sendFull(request: Request | Caller, code: int, contentType: string,
+              body: string): Future[void] {.async.} =
+  ## Written for either side of the proxy door: a plain `Request` on the doors
+  ## whose body has its own, smaller cap, a `Caller` on the chat path. Nim does
+  ## not deref a `ref` to match a `Request` parameter, so the union is what lets
+  ## one signature serve both, and nothing below a door has to care which it got.
+  await request.client.sendFull(code, contentType, body)
+
+proc sendErrorBody(request: Request | Caller, code: int,
+                   payload: string): Future[void] {.async.} =
+  await request.client.sendErrorBody(code, payload)
 
 proc chunkFrame(data: string): string =
   toHex(data.len).toLowerAscii() & "\r\n" & data & "\r\n"
@@ -2402,14 +2464,18 @@ proc noLegEnabledBody(): string =
   "{\"error\":{\"type\":\"no_leg_enabled\",\"message\":" &
     jsonEscape("every provider is switched off in the gateway") & "}}"
 
-proc sendErrorBodyWithHeaders(request: Request, code: int, payload: string,
+proc sendErrorBodyWithHeaders(client: AsyncSocket, code: int, payload: string,
                               extra: seq[(string, string)]): Future[void] {.async.} =
   var headers = @[("Content-Type", "application/json"),
                   ("Content-Length", $payload.len),
                   ("Cache-Control", "no-store")]
   for pair in extra:
     headers.add pair
-  await request.client.send(buildHead(code, headers) & payload)
+  await client.send(buildHead(code, headers) & payload)
+
+proc sendErrorBodyWithHeaders(request: Request | Caller, code: int, payload: string,
+                              extra: seq[(string, string)]): Future[void] {.async.} =
+  await request.client.sendErrorBodyWithHeaders(code, payload, extra)
 
 proc credentialRefreshBody(reason, detail: string): string =
   ## §4: the type is the reason token, so a caller can tell a credential problem
@@ -2859,13 +2925,17 @@ proc retryPauseMs*(attempt: int, jitterSeed: int): int =
     return pause
   pause + (abs(jitterSeed) mod (span + 1))
 
-proc attemptLeg(gateway: Gateway, request: Request, leg: Leg, bearer: string,
-                body: string, stream: bool, totalDeadline: float,
+proc attemptLeg(gateway: Gateway, request: Caller, leg: Leg, bearer: string,
+                stream: bool, totalDeadline: float,
                 aliasMapped = false): Future[AttemptOutcome] {.async.} =
   ## One leg, one attempt, and the caller's response written from here when the
   ## attempt produced one. The failover window ends when response headers arrive
   ## (§3b.2), so everything below that line either serves or aborts.
+  ##
+  ## The bytes to send live in `request.body`: a `string` parameter here would be
+  ## copied into this frame's closure and kept for as long as the dial takes.
   result.status = 502
+  let bodyLen = request.body.len
   let uri = parseUri(leg.baseUrl)
   let isTls = uri.scheme == "https"
 
@@ -2894,7 +2964,7 @@ proc attemptLeg(gateway: Gateway, request: Request, leg: Leg, bearer: string,
       head.add ":" & uri.port
     head.add "\r\n"
     head.add "Content-Type: application/json\r\n"
-    head.add "Content-Length: " & $body.len & "\r\n"
+    head.add "Content-Length: " & $bodyLen & "\r\n"
     head.add "Accept: " & (if stream: "text/event-stream" else: "application/json") & "\r\n"
     head.add "Connection: close\r\n"
     var hasAuthorization = false
@@ -2914,8 +2984,8 @@ proc attemptLeg(gateway: Gateway, request: Request, leg: Leg, bearer: string,
       result.kind = akFailed
       result.reason = if isTls: TokenDialTimeout else: TokenConnRefused
       return
-    if body.len > 0:
-      if not await client.awaitSend(body, totalDeadline):
+    if bodyLen > 0:
+      if not await client.awaitSend(request.body, totalDeadline):
         result.kind = akFailed
         result.reason = TokenConnRefused
         return
@@ -2924,7 +2994,7 @@ proc attemptLeg(gateway: Gateway, request: Request, leg: Leg, bearer: string,
     result.headerWindowMs =
       if stream: streamHeaderDeadlineMs(gateway.cfg.headerStreamBaseMs,
                                         gateway.cfg.headerStreamPerKiBMs,
-                                        gateway.cfg.headerStreamMaxMs, body.len)
+                                        gateway.cfg.headerStreamMaxMs, bodyLen)
       else: gateway.cfg.headerNonStreamMs
     let headerSentAt = epochTime()
     let headerDeadline = deadlineIn(result.headerWindowMs)
@@ -3129,16 +3199,22 @@ proc attemptLeg(gateway: Gateway, request: Request, leg: Leg, bearer: string,
 
 # -------------------------------------------------------------------- proxy ---
 
-proc handleChat(gateway: Gateway, request: Request): Future[void] {.async.} =
+proc handleChat(gateway: Gateway, request: Caller): Future[void] {.async.} =
   let started = epochTime()
   let totalDeadline = deadlineIn(TotalNonStreamMs)
-  let callerBody = request.body
-  let stream = wantsStream(callerBody)
-  let forwardBody = if stream: injectIncludeUsage(callerBody) else: callerBody
+  let facts = chatFacts(request.body)
+  let stream = facts.stream
+
+  # R10: a stream asks the leg to report usage, and the key is added only when the
+  # caller sent none. `forwarded` is the caller's own request unless those bytes
+  # actually change, so a request that needs no edit is never copied.
+  var forwarded = request
+  if stream and needsIncludeUsage(request.body):
+    forwarded = request.withBody(injectIncludeUsage(request.body))
 
   # Item 2: a `kori/<alias>` model is a gateway name resolved per leg, so one
   # caller name can reach providers that do not share model ids.
-  let callerModel = requestModel(callerBody)
+  let callerModel = facts.model
   let alias = aliasOf(callerModel)
 
   var chain = Chain()
@@ -3154,7 +3230,7 @@ proc handleChat(gateway: Gateway, request: Request): Future[void] {.async.} =
 
   # Item 4: the caller's effort, read once from the bytes that reach the legs.
   # Empty means the caller named none, and then nothing here changes the body.
-  let callerEffort = requestEffort(forwardBody)
+  let callerEffort = facts.effort
   var effortSkips = 0
   var dials = 0
   var effortClampedLog = ""
@@ -3170,7 +3246,7 @@ proc handleChat(gateway: Gateway, request: Request): Future[void] {.async.} =
   var lastRateStatus = 429
   var lastRateS = -1
   let singleLeg = gateway.enabledLegCount() == 1
-  let promptKib = forwardBody.len div 1024
+  let promptKib = forwarded.body.len div 1024
 
   var aliasKnown = false
   if alias.isSome and not aliasTooLong(alias.get):
@@ -3265,24 +3341,40 @@ proc handleChat(gateway: Gateway, request: Request): Future[void] {.async.} =
       # DEC-10: a leg that names a model gets that id, and only that leg does. An
       # alias request resolves per leg instead: a leg's static `model` does not
       # stand in for a missing alias mapping, it is only the non-alias default.
-      var legBody =
-        if alias.isSome: rewriteModel(forwardBody, leg.aliases[alias.get])
-        elif leg.hasModel: rewriteModel(forwardBody, leg.model)
-        else: forwardBody
-      servedModel =
+      #
+      # Each rewrite is asked for only when it would change a byte: a leg sent
+      # the caller's own model id, with nothing clamped, is handed the caller's
+      # body itself instead of a copy of it.
+      let rewriteTo =
         if alias.isSome: leg.aliases[alias.get]
         elif leg.hasModel: leg.model
         else: callerModel
+      servedModel = rewriteTo
       # Item 4: a clamped value is rewritten in place, textually, so every other
       # byte the caller sent still reaches the leg. A clamp is recorded against
       # the leg that answers, so a clamp on a leg that then failed is replaced by
       # whatever the next leg decided.
-      if effortChoice.clamped:
-        legBody = rewriteTopLevelString(legBody, "reasoning_effort",
-                                        effortChoice.sent)
       effortClampedLog =
         if effortChoice.clamped: callerEffort & ">" & effortChoice.sent
         else: ""
+      # The leg's bytes are built only when a byte changes. Binding the caller's
+      # own body to a local would copy it (Nim strings are values), so the
+      # untouched case stays a reference to `forwarded` and `attemptLeg` reads it
+      # from there, while the edited case pays exactly the edits it asked for.
+      var legRequest: Caller
+      if rewriteTo == callerModel and not effortChoice.clamped:
+        legRequest = forwarded
+      else:
+        var bytes: string
+        if rewriteTo != callerModel:
+          bytes = rewriteModel(forwarded.body, rewriteTo)
+          if effortChoice.clamped:
+            bytes = rewriteTopLevelString(bytes, "reasoning_effort",
+                                          effortChoice.sent)
+        else:
+          bytes = rewriteTopLevelString(forwarded.body, "reasoning_effort",
+                                        effortChoice.sent)
+        legRequest = forwarded.withBody(move bytes)
       # P1: one leg may be dialled more than once. A dead key in the pool rotates
       # before the leg is blamed, a retryable transport failure gets the leg's
       # `retries` extra dials, and a 401 on an oauth leg buys one forced refresh.
@@ -3310,12 +3402,15 @@ proc handleChat(gateway: Gateway, request: Request): Future[void] {.async.} =
       let probing = gateway.legs[index].coolingUntil > 0
       if probing:
         gateway.legs[index].probeInFlight = true
+      # The bytes this leg is sent, built once for the leg and reused across its
+      # retries and key rotations. A leg handed the caller's own model id gets the
+      # caller's request itself, so the common case allocates nothing here.
       var outcome: AttemptOutcome
       block legDials:
         while true:
-          outcome = await gateway.attemptLeg(request, leg,
+          outcome = await gateway.attemptLeg(legRequest, leg,
                                              gateway.bearerFor(index, keyIndex),
-                                             legBody, stream, totalDeadline,
+                                             stream, totalDeadline,
                                              alias.isSome)
           if outcome.kind != akFailed:
             break legDials
@@ -3505,13 +3600,14 @@ proc handleChat(gateway: Gateway, request: Request): Future[void] {.async.} =
 
 # ------------------------------------------------------------- systemone ---
 
-proc attemptSystemone(gateway: Gateway, request: Request, leg: SystemoneLeg,
-                      body: string, totalDeadline: float): Future[AttemptOutcome] {.async.} =
+proc attemptSystemone(gateway: Gateway, request: Caller, leg: SystemoneLeg,
+                      totalDeadline: float): Future[AttemptOutcome] {.async.} =
   ## DEC-19. One System One leg, one attempt, no retry and no key pool: the body
   ## goes upstream with exactly one field changed (the model id) and whatever the
   ## provider answers is written back untouched. A response is forwarded when it
   ## arrives, so there is no failover window after the caller has seen a byte.
   result.status = 502
+  let bodyLen = request.body.len
   let uri = parseUri(leg.baseUrl)
   let isTls = uri.scheme == "https"
 
@@ -3536,7 +3632,7 @@ proc attemptSystemone(gateway: Gateway, request: Request, leg: SystemoneLeg,
       head.add ":" & uri.port
     head.add "\r\n"
     head.add "Content-Type: application/json\r\n"
-    head.add "Content-Length: " & $body.len & "\r\n"
+    head.add "Content-Length: " & $bodyLen & "\r\n"
     head.add "Accept: application/json\r\n"
     head.add "Connection: close\r\n"
     var hasAuthorization = false
@@ -3555,8 +3651,8 @@ proc attemptSystemone(gateway: Gateway, request: Request, leg: SystemoneLeg,
       result.kind = akFailed
       result.reason = if isTls: TokenDialTimeout else: TokenConnRefused
       return
-    if body.len > 0:
-      if not await client.awaitSend(body, totalDeadline):
+    if bodyLen > 0:
+      if not await client.awaitSend(request.body, totalDeadline):
         result.kind = akFailed
         result.reason = TokenConnRefused
         return
@@ -3687,14 +3783,13 @@ proc attemptSystemone(gateway: Gateway, request: Request, leg: SystemoneLeg,
   finally:
     closeQuietly(socket)
 
-proc handleSystemone(gateway: Gateway, request: Request): Future[void] {.async.} =
+proc handleSystemone(gateway: Gateway, request: Caller): Future[void] {.async.} =
   ## DEC-19. `POST /v1/systemone`: a passthrough for a decision request. The one
   ## edit is the top-level `model`, replaced with the leg's configured id; every
   ## other byte the caller sent reaches the provider. No streaming (System One is
   ## one JSON answer), no retry, no key pool, no second protocol path.
   let started = epochTime()
   let totalDeadline = deadlineIn(TotalNonStreamMs)
-  var body = request.body
 
   var status = 502
   var route = ""
@@ -3714,7 +3809,7 @@ proc handleSystemone(gateway: Gateway, request: Request): Future[void] {.async.}
   var lastRateStatus = 429
   var lastRateS = -1
   let singleLeg = gateway.systemoneEnabledCount() == 1
-  let promptKib = body.len div 1024
+  let promptKib = request.body.len div 1024
 
   let order = gateway.systemoneOrder(epochTime())
   if order.len == 0:
@@ -3735,7 +3830,7 @@ proc handleSystemone(gateway: Gateway, request: Request): Future[void] {.async.}
       await request.sendErrorBodyWithHeaders(503,
         allLegsCoolingBody(retryAfterS), @[("Retry-After", $retryAfterS)])
 
-  if not answered and body.strip().len == 0:
+  if not answered and request.body.strip().len == 0:
     route = gateway.cfg.systemone[0].name
     await request.sendErrorBody(400,
       "{\"error\":{\"type\":\"bad_request\",\"message\":\"body\"}}")
@@ -3748,9 +3843,13 @@ proc handleSystemone(gateway: Gateway, request: Request): Future[void] {.async.}
       route = leg.name
       gateway.systemone[index].attempted = true
       servedModel = leg.model
-      let legBody = rewriteModel(body, leg.model)
-      let outcome = await gateway.attemptSystemone(request, leg, legBody,
-                                                  totalDeadline)
+      # Same rule as the chat door: the leg is handed the caller's request itself
+      # when its configured model id is already the one in the body, and only a
+      # real edit allocates.
+      let legRequest =
+        if leg.model == requestModel(request.body): request
+        else: request.withBody(rewriteModel(request.body, leg.model))
+      let outcome = await gateway.attemptSystemone(legRequest, leg, totalDeadline)
       if outcome.kind == akFailed:
         gateway.startSystemoneCooldown(index, outcome.reason,
                                        outcome.headerWindowMs, singleLeg,
@@ -5361,7 +5460,11 @@ proc handleStatic(gateway: Gateway,
   let payload = if request.reqMethod == HttpHead: "" else: entry.body
   await request.client.send(buildHead(200, headers) & payload)
 
-proc routeRequest(gateway: Gateway, request: Request): Future[void] {.async.} =
+proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async.} =
+  ## `sink` so the two proxy doors can take the caller's body away with a move
+  ## instead of a copy. Everything else on this surface reads the request and
+  ## answers with a small body of its own, so a plain `Request` is what those
+  ## doors keep.
   let path = request.url.path
   if path == "/healthz":
     if request.reqMethod notin {HttpGet, HttpHead}:
@@ -5440,7 +5543,9 @@ proc routeRequest(gateway: Gateway, request: Request): Future[void] {.async.} =
     if request.reqMethod != HttpPost:
       await respondMethodNotAllowed(request, allow = "POST")
     else:
-      await gateway.handleChat(request)
+      # The caller's body leaves this frame once, by move, and every hop below
+      # carries one ref to it instead of its own copy.
+      await gateway.handleChat(asCaller(request))
   elif path == "/v1/systemone":
     # DEC-19. A second door with its own upstreams. A config that declares no
     # `systemone` block has no such route, and 404 is the honest answer: the
@@ -5450,15 +5555,18 @@ proc routeRequest(gateway: Gateway, request: Request): Future[void] {.async.} =
     elif request.reqMethod != HttpPost:
       await respondMethodNotAllowed(request, allow = "POST")
     else:
-      await gateway.handleSystemone(request)
+      await gateway.handleSystemone(asCaller(request))
   else:
     # Last in the chain on purpose: /healthz, /admin/* and /v1/* keep their
     # priority, so the D11 envelope is untouched by the static surface.
     await gateway.handleStatic(request)
 
-proc dispatch*(gateway: Gateway, request: Request): Future[void] {.async.} =
+proc dispatch*(gateway: Gateway, request: sink Request): Future[void] {.async.} =
   ## Every client request passes here, so a shutdown knows how much is still in
   ## flight without asking the HTTP layer.
+  ##
+  ## `sink` on purpose: the caller's body is the one buffer this process must not
+  ## duplicate, and the two proxy doors take it from here with a move.
   inc gateway.inFlight
   try:
     # DEC-24. The listener hands us a socket the HTTP layer accepted, and neither
@@ -5680,8 +5788,11 @@ proc main() =
   installStopHandlers()
   let server = newAsyncHttpServer(maxBody = MaxRequestBytes,
                                   readTimeout = ReadTimeoutMs)
-  let handler = proc (request: Request): Future[void] {.async, gcsafe.} =
-    await gateway.dispatch(request)
+  let handler = proc (request: Request): Future[void] {.gcsafe.} =
+    # A plain proc, not `{.async.}`: an async frame would copy the whole body
+    # into its closure before `dispatch` ever saw it. Here the request is handed
+    # on and moved, one buffer from the socket read to the leg.
+    gateway.dispatch(request)
   let serving = server.serve(Port(cfg.listenPort), handler, cfg.listenHost)
   # serve() ends only when the listener does: during a shutdown its accept fails
   # on the closed socket, and that error is read here so the way out is not an

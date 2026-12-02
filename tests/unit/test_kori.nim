@@ -331,6 +331,34 @@ block:
     """{"stream_options":{"include_usage":true}}"""
 
 block:
+  # One parse answers the three facts the walk needs. `needsIncludeUsage` is the
+  # question asked first, so a stream that already carries the key is never
+  # copied: the answer and the no-op injector have to agree on that.
+  let facts = chatFacts(StreamRequest)
+  let alreadyThere = injectIncludeUsage(StreamRequest)
+  check "chatFacts reads the model", facts.model == "flash"
+  check "chatFacts reads the effort", facts.effort == ""
+  check "chatFacts reads the stream flag", facts.stream
+  check "chatFacts agrees with the single-field readers it replaces",
+    facts.model == requestModel(StreamRequest) and
+    facts.effort == requestEffort(StreamRequest) and
+    facts.stream == wantsStream(StreamRequest)
+  check "chatFacts on a body that is not JSON names nothing",
+    chatFacts("not json") == ChatFacts()
+  check "chatFacts reads a non-object root as nothing",
+    chatFacts("[]") == ChatFacts()
+  check "chatFacts takes the last of a duplicated key",
+    chatFacts("""{"model":"a","model":"b"}""").model == "b"
+  check "chatFacts does not read a nested key as a top-level one",
+    chatFacts("""{"messages":[{"model":"inner"}],"stream":true}""").model == ""
+  check "needsIncludeUsage is false once the key is there",
+    not needsIncludeUsage(alreadyThere)
+  check "needsIncludeUsage is true when the caller sent none",
+    needsIncludeUsage(StreamRequest)
+  check "needsIncludeUsage is false for a body with no object to add it to",
+    not needsIncludeUsage("[]") and not needsIncludeUsage("")
+
+block:
   # DEC-10: the leg's model id replaces the caller's, and the rest of the bytes
   # stay as the caller wrote them.
   let rewritten = rewriteModel(StreamRequest, "deepseek/deepseek-v4-1-flash")
