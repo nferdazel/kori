@@ -11,6 +11,21 @@ this one, is the answer to "what is live".
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-02
+
+### Changed
+
+- The HTTP transport is qummy 0.9.2 instead of `std/asynchttpserver`. Routes, statuses, headers,
+  JSON envelopes, request log, `/metrics`, admin gate and SSE framing are unchanged.
+  - A body over 16 MiB gets a `413` on the declared `Content-Length` before a byte is buffered.
+  - New limits where asynchttpserver had none: 64 KiB of headers, 30 s for the header phase,
+    60 s for the body, 60 s keep-alive idle, 300 s to write, 4096 connections.
+  - 64 transport workers cap in-flight requests, with a 256-entry queue and a `503` past it. The
+    workers park and one dispatcher thread runs the `{.async.}` code, so each `Gateway` field
+    still has one writer.
+  - Stop keeps the two log lines and the exit codes: `0` when everything drained, `75` at the
+    5 s ceiling with work left.
+
 ## [0.10.10] - 2026-12-02
 
 ### Fixed
