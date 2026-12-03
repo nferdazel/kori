@@ -11,6 +11,15 @@ this one, is the answer to "what is live".
 
 ## [Unreleased]
 
+### Changed
+
+- The HTTP transport moves from qummy 0.9.2 to 0.10.1. Zero breaking API changes: the
+  `Request`/`respond` surface, `serverConfig` fields and the `413` framing check kori relies on
+  are unchanged. The release adds opt-in middlewares, drain-aware health probes, precompressed
+  static assets, `Router.mount`, typed request helpers, and static-file dot-segment hardening;
+  kori's own `/healthz`, request log, router and embedded dashboard keep their current behavior,
+  so none of those are adopted here.
+
 ## [0.11.0] - 2026-12-02
 
 ### Changed
