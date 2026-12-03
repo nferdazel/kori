@@ -8,7 +8,7 @@ bin         = @["kori"]
 requires "nim >= 2.0.0"
 # Not on nimble.directory, so the git tag is the only form that resolves. Pinned exactly:
 # kori's response path is written against this surface.
-requires "https://github.com/qouver/qummy.git#0.9.2"
+requires "https://github.com/qouver/qummy.git#0.10.1"
 
 task test, "Run the slice-1 unit tests":
   # -d:ssl because the unit test imports the gateway module, whose TLS path is
