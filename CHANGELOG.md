@@ -19,6 +19,9 @@ this one, is the answer to "what is live".
   static assets, `Router.mount`, typed request helpers, and static-file dot-segment hardening;
   kori's own `/healthz`, request log, router and embedded dashboard keep their current behavior,
   so none of those are adopted here.
+- qummy is in the nimble registry now, so `kori.nimble` declares it by name
+  (`qummy == 0.10.1`) instead of the git URL. The version stays pinned exactly; only the
+  requirement form changed.
 
 ## [0.11.0] - 2026-12-02
 
