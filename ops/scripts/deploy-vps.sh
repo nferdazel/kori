@@ -271,6 +271,132 @@ run_smoke() {
   return 1
 }
 
+# Render, validate, and apply the Caddy edge block when KORI_EDGE_TOKEN is set.
+# Sets EDGE_CHANGED=1 only when the rendered bytes changed and Caddy was restarted.
+# Invoked in both OPS_ONLY and full deploy paths so ops-only Caddyfile patches land immediately.
+EDGE_CHANGED=0
+sync_edge_block() {
+  local rendered edge_template old_umask line out validate_log vline jline
+  EDGE_CHANGED=0
+  if [ -z "${KORI_EDGE_TOKEN:-}" ]; then
+    # Not fatal: a host can be deliberately edge-less. But it must not be silent. The block on disk
+    # keeps whatever bearer the last deploy rendered, so an empty token here means the edge either
+    # runs a token nobody chose or has no block at all, and the deploy log is the only place that
+    # would say so.
+    log "==> WARN: KORI_EDGE_TOKEN is empty; the ai.qouver.com/dash.qouver.com block was not rendered and the edge keeps whatever it served before"
+    return 0
+  fi
+  # Fail closed before touching site.caddy: quotes, braces, backslashes, or whitespace/CR/LF
+  # would break out of the `"Bearer ..."` token literal and inject arbitrary Caddyfile syntax.
+  case "$KORI_EDGE_TOKEN" in
+    *\"*|*"{"*|*"}"*|*"\\"*|*[[:space:]]*)
+      die "KORI_EDGE_TOKEN contains disallowed Caddyfile characters (quotes, braces, backslash, or whitespace)"
+      ;;
+  esac
+  rendered="$APP_DIR/caddy/site.caddy"
+  mkdir -p "$APP_DIR/caddy"
+  # An unchanged block is not rewritten and, above all, not restarted. Caddy's own unit sets
+  # TimeoutStopSec=5s, so a restart SIGKILLs it: every in-flight completion and every SSE stream
+  # is cut. Measured on qouver1, 2026-11-21: the journal carries four `Failed with result
+  # 'timeout'` lines and the deploy log fifteen "rendered edge block" lines, almost all of them
+  # for an identical file — the block only changes when the template or the token does.
+  # The token is not compared here, so a rotated token still restarts: the rendered bytes differ.
+  CADDY_BAK=""
+  if [ -f "$rendered" ]; then
+    CADDY_BAK="$rendered.prev.$$"
+    # `cp -p` reapplies owner and group, and the deploy user is not in the caddy group, so a
+    # restore that is otherwise fine can die on an ownership call. install sets the mode and lets
+    # the setgid caddy dir supply the group: same end state, no ownership attempt.
+    install -m 0640 "$rendered" "$CADDY_BAK" || die "could not back up $rendered — edge block untouched"
+  fi
+  old_umask="$(umask)"
+  umask 077
+  edge_template="$MONO_DIR/ops/caddy/Caddyfile.kori.example"
+  [ -f "$edge_template" ] || die "edge template missing: $edge_template"
+  : >"$rendered.tmp.$$"
+  while IFS= read -r line || [ -n "$line" ]; do
+    out="${line//__KORI_EDGE_TOKEN__/$KORI_EDGE_TOKEN}"
+    printf '%s\n' "$out" >>"$rendered.tmp.$$"
+  done <"$edge_template"
+  chmod 0640 "$rendered.tmp.$$"
+  # Compared before the rename, against the file that is serving right now. `cmp` reads both sides;
+  # neither copy leaves the deploy user, and the temp is already 0600 by the umask above.
+  if [ -f "$rendered" ] && cmp -s "$rendered.tmp.$$" "$rendered"; then
+    rm -f "$rendered.tmp.$$"
+    umask "$old_umask"
+    rm -f "$CADDY_BAK"; CADDY_BAK=""
+    log "==> edge block unchanged, not re-rendered and caddy not restarted"
+    return 0
+  fi
+  mv -f "$rendered.tmp.$$" "$rendered"
+  umask "$old_umask"
+  EDGE_CHANGED=1
+  # SELinux: Caddy runs as httpd_t and must be able to read this file (team note, 2026-11-15).
+  restorecon "$rendered" 2>/dev/null || true
+  log "==> rendered edge block $rendered"
+  # Validate before the restart. A block that does not adapt takes every site on this host down
+  # with it: the first run carried `servers` inside a site block (a global-only option), Caddy
+  # exited 1 and the whole edge was dark until the import was commented out by hand (2026-11-16).
+  # `caddy validate` adapts /etc/caddy/Caddyfile, which imports the block just rendered, so it
+  # catches this with zero downtime. It needs root for the same reason the restart does.
+  # The output goes to a 0600 file and is logged with the token masked: an adapt error quotes the
+  # offending line, and one of those lines carries the bearer.
+  validate_log="$(umask 077; mktemp)"
+  # The redirect stays on the deploy user's side on purpose: the file is created 0600 by mktemp,
+  # and `sudo tee` would need root to write into a path the script then has to read back.
+  # shellcheck disable=SC2024
+  if ! sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >"$validate_log" 2>&1; then
+    log "ERROR: the rendered block does not validate; restoring the previous one, caddy untouched"
+    if [ -n "$CADDY_BAK" ]; then
+      mv -f "$CADDY_BAK" "$rendered"
+      CADDY_BAK=""
+    else
+      # Never remove the file: /etc/caddy/Caddyfile imports it unconditionally, and a missing
+      # import target makes Caddy refuse to start ("File to import not found"), so the next
+      # restart would take every site down. A comment-only block adapts to nothing.
+      printf '# kori edge block withdrawn: the rendered block did not validate\n' >"$rendered"
+    fi
+    # Masking happens in the shell, not through sed: the token must never reach another
+    # process's argv, which is the same rule the render itself follows.
+    tail -n 5 "$validate_log" | while IFS= read -r vline; do
+      log "    caddy: ${vline//$KORI_EDGE_TOKEN/<redacted>}"
+    done
+    rm -f "$validate_log"
+    exit 1
+  fi
+  rm -f "$validate_log"
+  log "==> edge block validates (caddy validate)"
+  # `admin off` on qouver1 makes `caddy reload` fail every time; restart is the switch.
+  # A Caddy that cannot load the new block takes every site on this host down with it, so a failed
+  # restart is not a warning: put back the block that was serving, restart once more, and fail the
+  # deploy either way. The journal lines copied below carry no token.
+  if sudo systemctl restart caddy; then
+    if [ -n "$CADDY_BAK" ]; then rm -f "$CADDY_BAK"; CADDY_BAK=""; fi
+  else
+    log "ERROR: caddy rejected the rendered block; restoring the previous one"
+    if [ -n "$CADDY_BAK" ]; then
+      mv -f "$CADDY_BAK" "$rendered"
+      CADDY_BAK=""
+    else
+      # Never remove the file: /etc/caddy/Caddyfile imports it unconditionally, and a missing
+      # import target makes Caddy refuse to start ("File to import not found"), taking every site
+      # on qouver1 down with it. A comment-only block adapts to nothing.
+      printf '# kori edge block withdrawn: caddy restart failed\n' >"$rendered"
+    fi
+    if sudo systemctl restart caddy; then
+      log "ERROR: caddy answers again with the previous block; deploy of ${SHORT} REJECTED at the edge"
+    else
+      log "ERROR: caddy did not restart even with the previous block restored — the public edge is down, human needed"
+    fi
+    if command -v journalctl >/dev/null 2>&1; then
+      journalctl -u caddy -n 20 --no-pager 2>&1 | while IFS= read -r jline; do log "    caddy: $jline"; done
+    else
+      log "    (journalctl not available here; read the caddy unit journal by hand)"
+    fi
+    exit 1
+  fi
+}
+
 # ── 4. Quadlet hardening gate (fail-closed) ─────────────────────────────────
 # The unit is the security boundary around the process, so a weaker copy from the repo never
 # replaces it. Aborts before anything is pulled, tagged or restarted.
@@ -375,41 +501,51 @@ install_probe_units() {
 }
 install_probe_units
 
-# ── 4b. Ops-only commit: the unit is the whole payload ─────────────────────
-# No image is pulled here, so .deployed_rev keeps the running image's revision. Install the unit
-# only when it differs, restart only then, prove the service answers, and restore the previous
-# file if it does not — the guarantee step 7 gives an image.
+# ── 4b. Ops-only commit: unit + edge block are the payload ──────────────────
+# No image is pulled here, so .deployed_rev keeps the running image's revision. Sync the edge
+# block and quadlet unit; if neither changed, exit 0 without restarting anything. If either
+# changed, prove the service answers and smoke passes, restoring the previous unit on failure.
 if [ "$OPS_ONLY" = "1" ]; then
+  sync_edge_block
   mkdir -p "$UNIT_DIR"
   UNIT_LIVE="$UNIT_DIR/${SERVICE}.container"
-  if cmp -s "$UNIT_STAGE" "$UNIT_LIVE"; then
-    log "==> ops-only commit $REV: live unit already matches, nothing to deploy or restart"
-    exit 0
-  fi
   UNIT_BAK=""
-  if [ -f "$UNIT_LIVE" ]; then
-    UNIT_BAK="$UNIT_LIVE.bak-$(date '+%Y%m%d-%H%M%S')"
-    cp -p "$UNIT_LIVE" "$UNIT_BAK" || die "could not back up $UNIT_LIVE — unit untouched"
+  UNIT_CHANGED=0
+  if ! cmp -s "$UNIT_STAGE" "$UNIT_LIVE"; then
+    if [ -f "$UNIT_LIVE" ]; then
+      UNIT_BAK="$UNIT_LIVE.bak-$(date '+%Y%m%d-%H%M%S')"
+      cp -p "$UNIT_LIVE" "$UNIT_BAK" || die "could not back up $UNIT_LIVE — unit untouched"
+    fi
+    install -m 0600 "$UNIT_STAGE" "$UNIT_LIVE.new.$$" && mv -f "$UNIT_LIVE.new.$$" "$UNIT_LIVE" \
+      || die "could not install $UNIT_STAGE"
+    UNIT_CHANGED=1
+    log "==> ops-only commit $REV: quadlet unit updated (backup ${UNIT_BAK:-none}), restarting $SERVICE"
   fi
-  install -m 0600 "$UNIT_STAGE" "$UNIT_LIVE.new.$$" && mv -f "$UNIT_LIVE.new.$$" "$UNIT_LIVE" \
-    || die "could not install $UNIT_STAGE"
-  log "==> ops-only commit $REV: quadlet unit updated (backup ${UNIT_BAK:-none}), restarting $SERVICE"
-  restart_service || true
-  if wait_healthy; then
-    log "==> health gate passed after the unit-only restart ($HEALTH_URL); image unchanged at $(cat "$STATE_FILE" 2>/dev/null || echo unknown)"
+  if [ "$UNIT_CHANGED" != "1" ] && [ "$EDGE_CHANGED" != "1" ]; then
+    log "==> ops-only commit $REV: live unit and edge block already match, nothing to deploy or restart"
     exit 0
   fi
-  log "ERROR: $SERVICE did not answer $HEALTH_URL after the unit-only restart — restoring the previous unit"
-  if [ -n "$UNIT_BAK" ] && [ -f "$UNIT_BAK" ]; then
-    install -m 0600 "$UNIT_BAK" "$UNIT_LIVE"
+  if [ "$UNIT_CHANGED" = "1" ]; then
     restart_service || true
-    if wait_healthy; then
-      log "==> unit rollback verified: previous unit restored from $(basename "$UNIT_BAK") and the service answers"
+  fi
+  if wait_healthy && run_smoke; then
+    log "==> ops-only commit $REV: health and smoke gates passed ($HEALTH_URL); image unchanged at $(cat "$STATE_FILE" 2>/dev/null || echo unknown)"
+    exit 0
+  fi
+  log "ERROR: ops-only commit $REV failed health/smoke gate"
+  if [ "$UNIT_CHANGED" = "1" ]; then
+    log "ERROR: $SERVICE failed gate after the unit-only restart — restoring the previous unit"
+    if [ -n "$UNIT_BAK" ] && [ -f "$UNIT_BAK" ]; then
+      install -m 0600 "$UNIT_BAK" "$UNIT_LIVE"
+      restart_service || true
+      if wait_healthy; then
+        log "==> unit rollback verified: previous unit restored from $(basename "$UNIT_BAK") and the service answers"
+      else
+        log "WARNING: service still not answering $HEALTH_URL after restoring $(basename "$UNIT_BAK") — needs a human"
+      fi
     else
-      log "WARNING: service still not answering $HEALTH_URL after restoring $(basename "$UNIT_BAK") — needs a human"
+      log "WARNING: no previous unit to restore — the installed unit stays, needs a human"
     fi
-  else
-    log "WARNING: no previous unit to restore — the installed unit stays, needs a human"
   fi
   exit 1
 fi
@@ -497,7 +633,7 @@ verify_signature() {
   local digest="$1" attempt=1
   while :; do
     if cosign verify "$digest" \
-      --certificate-identity-regexp "^https://github.com/nferdazel/kori/" \
+      --certificate-identity "https://github.com/nferdazel/kori/.github/workflows/ci.yml@refs/heads/main" \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null 2>&1; then
       if [ "$attempt" -gt 1 ]; then
         log "==> cosign verify passed on attempt $attempt for ${digest##*@}"
@@ -585,117 +721,7 @@ else
   log "==> quadlet unit updated (backup ${UNIT_BAK:-none})"
 fi
 
-if [ -n "${KORI_EDGE_TOKEN:-}" ]; then
-  RENDERED="$APP_DIR/caddy/site.caddy"
-  mkdir -p "$APP_DIR/caddy"
-  # An unchanged block is not rewritten and, above all, not restarted. Caddy's own unit sets
-  # TimeoutStopSec=5s, so a restart SIGKILLs it: every in-flight completion and every SSE stream
-  # is cut. Measured on qouver1, 2026-11-21: the journal carries four `Failed with result
-  # 'timeout'` lines and the deploy log fifteen "rendered edge block" lines, almost all of them
-  # for an identical file — the block only changes when the template or the token does.
-  # The token is not compared here, so a rotated token still restarts: the rendered bytes differ.
-  RENDER_CHANGED=0
-  CADDY_BAK=""
-  if [ -f "$RENDERED" ]; then
-    CADDY_BAK="$RENDERED.prev.$$"
-    # `cp -p` reapplies owner and group, and the deploy user is not in the caddy group, so a
-    # restore that is otherwise fine can die on an ownership call. install sets the mode and lets
-    # the setgid caddy dir supply the group: same end state, no ownership attempt.
-    install -m 0640 "$RENDERED" "$CADDY_BAK" || die "could not back up $RENDERED — edge block untouched"
-  fi
-  OLD_UMASK="$(umask)"
-  umask 077
-  EDGE_TEMPLATE="$MONO_DIR/ops/caddy/Caddyfile.kori.example"
-  [ -f "$EDGE_TEMPLATE" ] || die "edge template missing: $EDGE_TEMPLATE"
-  : >"$RENDERED.tmp.$$"
-  while IFS= read -r line || [ -n "$line" ]; do
-    out="${line//__KORI_EDGE_TOKEN__/$KORI_EDGE_TOKEN}"
-    printf '%s\n' "$out" >>"$RENDERED.tmp.$$"
-  done <"$EDGE_TEMPLATE"
-  chmod 0640 "$RENDERED.tmp.$$"
-  # Compared before the rename, against the file that is serving right now. `cmp` reads both sides;
-  # neither copy leaves the deploy user, and the temp is already 0600 by the umask above.
-  if [ -f "$RENDERED" ] && cmp -s "$RENDERED.tmp.$$" "$RENDERED"; then
-    rm -f "$RENDERED.tmp.$$"
-    umask "$OLD_UMASK"
-    rm -f "$CADDY_BAK"; CADDY_BAK=""
-    log "==> edge block unchanged, not re-rendered and caddy not restarted"
-  else
-    mv -f "$RENDERED.tmp.$$" "$RENDERED"
-    umask "$OLD_UMASK"
-    RENDER_CHANGED=1
-  fi
-  if [ "$RENDER_CHANGED" = "1" ]; then
-    # SELinux: Caddy runs as httpd_t and must be able to read this file (team note, 2026-11-15).
-    restorecon "$RENDERED" 2>/dev/null || true
-    log "==> rendered edge block $RENDERED"
-    # Validate before the restart. A block that does not adapt takes every site on this host down
-    # with it: the first run carried `servers` inside a site block (a global-only option), Caddy
-    # exited 1 and the whole edge was dark until the import was commented out by hand (2026-11-16).
-    # `caddy validate` adapts /etc/caddy/Caddyfile, which imports the block just rendered, so it
-    # catches this with zero downtime. It needs root for the same reason the restart does.
-    # The output goes to a 0600 file and is logged with the token masked: an adapt error quotes the
-    # offending line, and one of those lines carries the bearer.
-    VALIDATE_LOG="$(umask 077; mktemp)"
-    # The redirect stays on the deploy user's side on purpose: the file is created 0600 by mktemp,
-    # and `sudo tee` would need root to write into a path the script then has to read back.
-    # shellcheck disable=SC2024
-    if ! sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >"$VALIDATE_LOG" 2>&1; then
-      log "ERROR: the rendered block does not validate; restoring the previous one, caddy untouched"
-      if [ -n "$CADDY_BAK" ]; then
-        mv -f "$CADDY_BAK" "$RENDERED"
-        CADDY_BAK=""
-      else
-        # Never remove the file: /etc/caddy/Caddyfile imports it unconditionally, and a missing
-        # import target makes Caddy refuse to start ("File to import not found"), so the next
-        # restart would take every site down. A comment-only block adapts to nothing.
-        printf '# kori edge block withdrawn: the rendered block did not validate\n' >"$RENDERED"
-      fi
-      # Masking happens in the shell, not through sed: the token must never reach another
-      # process's argv, which is the same rule the render itself follows.
-      tail -n 5 "$VALIDATE_LOG" | while IFS= read -r vline; do
-        log "    caddy: ${vline//$KORI_EDGE_TOKEN/<redacted>}"
-      done
-      rm -f "$VALIDATE_LOG"
-      exit 1
-    fi
-    rm -f "$VALIDATE_LOG"
-    log "==> edge block validates (caddy validate)"
-    # `admin off` on qouver1 makes `caddy reload` fail every time; restart is the switch.
-    # A Caddy that cannot load the new block takes every site on this host down with it, so a failed
-    # restart is not a warning: put back the block that was serving, restart once more, and fail the
-    # deploy either way. The journal lines copied below carry no token.
-    if sudo systemctl restart caddy; then
-      if [ -n "$CADDY_BAK" ]; then rm -f "$CADDY_BAK"; CADDY_BAK=""; fi
-    else
-      log "ERROR: caddy rejected the rendered block; restoring the previous one"
-      if [ -n "$CADDY_BAK" ]; then
-        mv -f "$CADDY_BAK" "$RENDERED"
-        CADDY_BAK=""
-      else
-        # No previous block existed, so the last state Caddy loaded is "no file at this path".
-        rm -f "$RENDERED"
-      fi
-      if sudo systemctl restart caddy; then
-        log "ERROR: caddy answers again with the previous block; deploy of ${SHORT} REJECTED at the edge"
-      else
-        log "ERROR: caddy did not restart even with the previous block restored — the public edge is down, human needed"
-      fi
-      if command -v journalctl >/dev/null 2>&1; then
-        journalctl -u caddy -n 20 --no-pager 2>&1 | while IFS= read -r jline; do log "    caddy: $jline"; done
-      else
-        log "    (journalctl not available here; read the caddy unit journal by hand)"
-      fi
-      exit 1
-    fi
-  fi
-else
-  # Not fatal: a host can be deliberately edge-less. But it must not be silent. The block on disk
-  # keeps whatever bearer the last deploy rendered, so an empty token here means the edge either
-  # runs a token nobody chose or has no block at all, and the deploy log is the only place that
-  # would say so.
-  log "==> WARN: KORI_EDGE_TOKEN is empty; the ai.qouver.com/dash.qouver.com block was not rendered and the edge keeps whatever it served before"
-fi
+sync_edge_block
 
 # ── 7. Restart + health gate + smoke, with automatic rollback ───────────────
 # A unit that does not render is never restarted into: systemd would drop the service and the old

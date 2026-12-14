@@ -22,25 +22,15 @@ ai.qouver.com {
 		import log_access
 	}
 
-	# Cloudflare's published ranges, listed literally. A stale list fails closed (the peer is
-	# not trusted, the request is refused), which is the direction we want. Refreshed at deploy
-	# from cloudflare.com/ips-v4 and ips-v6 — a manual step until it is scripted.
-	@cloudflare remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 \
-		141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 \
-		198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 \
-		131.0.72.0/22 \
-		2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 \
-		2a06:98c0::/29 2c0f:f248::/32
-
-	# Fail closed: a peer outside the ranges is not the proxy, so it is refused outright rather
-	# than admitted with a spoofable CF-Connecting-IP bucket.
+	# Cloudflare's published ranges, listed literally. Fail closed: a peer outside the ranges is
+	# not the proxy, so it is refused outright rather than admitted with a spoofable
+	# CF-Connecting-IP bucket. Refreshed at deploy from cloudflare.com/ips-v4 and ips-v6.
 	@not_cloudflare not remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 \
 		141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 \
 		198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 \
 		131.0.72.0/22 \
 		2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 \
 		2a06:98c0::/29 2c0f:f248::/32
-	respond @not_cloudflare "direct origin access is not allowed" 403
 
 	# `servers { trusted_proxies ... client_ip_headers CF-Connecting-IP }` is a GLOBAL option in
 	# Caddy: it belongs in the options block at the top of /etc/caddy/Caddyfile, not in a site
@@ -58,16 +48,18 @@ ai.qouver.com {
 	# forwards what the origin sends, so this is the only place the headers can come from.
 	import security
 
-	encode zstd gzip
+	# No `encode` here: compressing SSE buffers token chunks and compressing authenticated JSON
+	# opens a BREACH side-channel (OP-06).
+	# Inspect raw `{http.request.orig_uri}` (not `.path`, which Go already URL-decoded) to reject
+	# percent-encoded slashes and double slashes in the path portion before `?`.
+	@bad_uri expression `{http.request.orig_uri}.matches("^[^?]*(%2[fF]|//)")`
 
 	# Bearer gate. One token, one caller, one bill — there is no second password anywhere.
 	@no_bearer not header Authorization "Bearer __KORI_EDGE_TOKEN__"
-	respond @no_bearer "unauthorized" 401
 
-	# The dashboard and the scrape surface are loopback-only by decision (EDGE §3.7). Refused at
-	# the edge so a mistake inside the binary cannot expose them.
-	@admin path /admin /admin/* /metrics
-	respond @admin "not found" 404
+	# Strict allowlist: only the v1 API routes reach the binary; everything else (/admin/*,
+	# /session/*, /healthz, /metrics, HTML) answers 404 at the edge.
+	@allowed_ai path /v1/chat/completions /v1/models /v1/systemone
 
 	# Rate limit per real client IP. Needs the caddy-ratelimit module, which is NOT in a stock
 	# Caddy build: qouver1 runs the RPM binary (v2.11.9, 138 modules, no ratelimit), so this block
@@ -95,17 +87,25 @@ ai.qouver.com {
 	# No caching, ever: every path is an API path or a 404.
 	header Cache-Control "no-store"
 
-	reverse_proxy 127.0.0.1:8787 {
-		# SSE must not be buffered. Anything that holds a token stream for ten seconds is a bug,
-		# not a slow provider.
-		flush_interval -1
-		# Long body deadline: a 200k-token completion can stream for minutes. The binary enforces
-		# its own six deadlines (D2); Caddy must be the looser of the two or it cuts legs that are
-		# working.
-		transport http {
-			read_timeout 15m
-			write_timeout 15m
+	# `route` enforces literal top-to-bottom order; Caddy's default order would otherwise run
+	# `handle` before `respond` or reorder terminal handlers.
+	route {
+		respond @not_cloudflare "direct origin access is not allowed" 403
+		respond @bad_uri "bad request" 400
+		respond @no_bearer "unauthorized" 401
+		reverse_proxy @allowed_ai 127.0.0.1:8787 {
+			# SSE must not be buffered. Anything that holds a token stream for ten seconds is a bug,
+			# not a slow provider.
+			flush_interval -1
+			# Long body deadline: a 200k-token completion can stream for minutes. The binary enforces
+			# its own six deadlines (D2); Caddy must be the looser of the two or it cuts legs that are
+			# working.
+			transport http {
+				read_timeout 15m
+				write_timeout 15m
+			}
 		}
+		respond "not found" 404
 	}
 }
 
@@ -121,7 +121,6 @@ dash.qouver.com {
 		131.0.72.0/22 \
 		2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 \
 		2a06:98c0::/29 2c0f:f248::/32
-	respond @not_cloudflare "direct origin access is not allowed" 403
 
 	# Same shared snippet as the ai block, for the same reason: the dashboard is a page a browser
 	# loads, so `X-Frame-Options` and `Referrer-Policy` matter here most. Measured 2026-11-21:
@@ -129,19 +128,24 @@ dash.qouver.com {
 	# no HSTS and nothing that stops the page being framed.
 	import security
 
-	encode zstd gzip
+	# Reject percent-encoded slashes and double slashes on the raw wire URI before `?`.
+	@bad_uri expression `{http.request.orig_uri}.matches("^[^?]*(%2[fF]|//)")`
 
-	# Chat completions API is strictly for ai.qouver.com with bearer token; keep it blocked here.
-	@api path /v1 /v1/*
-	respond @api "not found" 404
+	# Compress static dashboard assets only; never compress authenticated `/admin/*` JSON (BREACH).
+	@dash_static path / /index.html /requests.html /routes.html /config.html /login.html \
+		/favicon.svg /assets/* /fonts/*
 
-	# /healthz answered {"status":"ok","version":...,"revision":...} to anyone, no credential
-	# (measured 2026-11-26). Both the readyz timer and the deploy health gate probe
-	# 127.0.0.1:8787 directly, past this proxy, so the public edge has no reason to answer it.
-	# Applied live on qouver1 first; this keeps it across the next re-render.
-	@probe path /healthz
-	respond @probe "not found" 404
+	# Strict allowlist: only dashboard assets, `/admin/*` UI endpoints, and `/session/*` reach the
+	# binary. `/v1/*`, `/healthz`, `/metrics`, and anything else answer 404 at the edge.
+	@allowed_dash path / /index.html /requests.html /routes.html /config.html /login.html \
+		/favicon.svg /assets/* /fonts/* \
+		/admin/state /admin/config /admin/log /admin/overrides /session/login /session/logout
 
-	# Dashboard UI and /admin/* read endpoints are reverse-proxied to kori on loopback.
-	reverse_proxy 127.0.0.1:8787
+	route {
+		respond @not_cloudflare "direct origin access is not allowed" 403
+		respond @bad_uri "bad request" 400
+		encode @dash_static zstd gzip
+		reverse_proxy @allowed_dash 127.0.0.1:8787
+		respond "not found" 404
+	}
 }

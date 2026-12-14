@@ -27,6 +27,7 @@ mkdir -p "$BIN" "$STATE" "$APP_DIR/logs"
 
 export FAKE_BASE_URL="http://127.0.0.1:8787"
 export FAKE_EDGE_URL="https://ai.qouver.com"
+export FAKE_DASH_URL="https://dash.qouver.com"
 export FAKE_GOOD_TOKEN="smoke-token"
 export FAKE_ADMIN_TOKEN="smoke-admin-token"
 
@@ -121,6 +122,17 @@ if [ "${url#*"$FAKE_EDGE_URL"}" != "$url" ]; then
       say 401; exit 0 ;;
   esac
 fi
+if [ "${url#*"$FAKE_DASH_URL"}" != "$url" ]; then
+  path="${url#"$FAKE_DASH_URL"}"
+  case "$path" in
+    /v1/models) say "${FAKE_DASH_V1_MODELS_CODE:-404}"; exit 0 ;;
+    '/v1%2fchat%2fcompletions') say "${FAKE_DASH_ENC_CODE:-400}"; exit 0 ;;
+    '//x/v1/chat/completions') say "${FAKE_DASH_DBL_CODE:-400}"; exit 0 ;;
+    /healthz) say "${FAKE_DASH_HEALTHZ_CODE:-404}"; exit 0 ;;
+    /login.html) say "${FAKE_DASH_LOGIN_CODE:-200}"; exit 0 ;;
+    *) say 404; exit 0 ;;
+  esac
+fi
 say 000
 STUB
 
@@ -160,6 +172,7 @@ reset_state() {
 run() {
   KORI_APP_DIR="$APP_DIR" KORI_LOG_FILE="$LOG_FILE" \
     KORI_EDGE_URL="${1:-}" KORI_EDGE_TOKEN="${2:-}" KORI_ADMIN_TOKEN="${3:-}" \
+    KORI_DASH_URL="${4:-}" \
     bash "$SMOKE" >"$ROOT/out.txt" 2>&1
   echo $?
 }
@@ -382,6 +395,55 @@ unset FAKE_EDGE_SECURITY
   || fail "an edge without HSTS passed the release gate"
 grep -q 'edge answers without Strict-Transport-Security' "$ROOT/out.txt" \
   && pass "the missing HSTS header is named" || fail "the missing HSTS header is not named"
+
+# ── scenario 15: 0-byte request log on fresh install -> PASS ───────────────
+reset_state
+: >"$LOG_FILE"
+rc="$(run "" "")"
+[ "$rc" = "0" ] && pass "0-byte request log exits 0" \
+  || fail "0-byte request log exited $rc: $(cat "$ROOT/out.txt")"
+grep -q 'OK   request log is empty, 0 bytes' "$ROOT/out.txt" \
+  && pass "0-byte request log is reported as empty OK" \
+  || fail "0-byte request log OK line missing: $(tr '\n' '|' <"$ROOT/out.txt")"
+
+# ── scenario 16: KORI_DASH_URL bypass matrix passes when edge blocks probes ─
+reset_state
+rc="$(run "" "" "" "$FAKE_DASH_URL")"
+[ "$rc" = "0" ] && pass "healthy dash edge exits 0" \
+  || fail "healthy dash edge exited $rc: $(cat "$ROOT/out.txt")"
+for expected in \
+  'OK   dash refuses /v1/models -> 404' \
+  'OK   dash refuses /v1%2fchat%2fcompletions -> 400' \
+  'OK   dash refuses //x/v1/chat/completions -> 400' \
+  'OK   dash refuses /healthz -> 404' \
+  'OK   dash GET /login.html -> 200'; do
+  grep -qF "$expected" "$ROOT/out.txt" \
+    && pass "dash check reported: $expected" \
+    || fail "missing dash check ($expected): $(tr '\n' '|' <"$ROOT/out.txt")"
+done
+grep -q -- '--path-as-is' "$STATE/calls.log" \
+  && pass "dash probes pass --path-as-is so curl does not normalize raw paths" \
+  || fail "dash probes missing --path-as-is"
+
+# ── scenario 17: KORI_DASH_URL bypass or outage -> FAIL ────────────────────
+for case_spec in \
+  'FAKE_DASH_V1_MODELS_CODE=200:/v1/models' \
+  'FAKE_DASH_ENC_CODE=200:/v1%2fchat%2fcompletions' \
+  'FAKE_DASH_DBL_CODE=502://x/v1/chat/completions' \
+  'FAKE_DASH_HEALTHZ_CODE=503:/healthz' \
+  'FAKE_DASH_LOGIN_CODE=404:/login.html'; do
+  env_kv="${case_spec%%:*}"
+  bad_path="${case_spec#*:}"
+  reset_state
+  rc="$(env "$env_kv" KORI_APP_DIR="$APP_DIR" KORI_LOG_FILE="$LOG_FILE" \
+    KORI_EDGE_URL="" KORI_EDGE_TOKEN="" KORI_ADMIN_TOKEN="" \
+    KORI_DASH_URL="$FAKE_DASH_URL" bash "$SMOKE" >"$ROOT/out.txt" 2>&1; echo $?)"
+  [ "$rc" != "0" ] && pass "dash failure ($env_kv) exits non-zero ($rc)" \
+    || fail "dash failure ($env_kv) passed smoke"
+  grep -qF "$bad_path" "$ROOT/out.txt" \
+    && pass "dash failure names $bad_path" \
+    || fail "dash failure did not name $bad_path: $(tr '\n' '|' <"$ROOT/out.txt")"
+done
 
 printf '\n%s\n' "artifacts: $ROOT"
 if [ "$FAILS" -eq 0 ]; then
