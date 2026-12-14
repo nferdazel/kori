@@ -204,6 +204,10 @@ const
   ## answers without a token: an unconfigured host does not advertise the surface.
   DefaultAdminWriteTokenFile* = "/etc/kori/admin-write.token"
   AdminWriteTokenEnv* = "KORI_ADMIN_WRITE_TOKEN_FILE"
+  ## Optional bearer gate for /v1/*: unset or empty keeps /v1/* open (local dev
+  ## and acceptance runs); when set, every /v1/* request fails closed on missing,
+  ## unreadable or empty files and requires a matching Authorization: Bearer.
+  ApiTokenEnv* = "KORI_API_TOKEN_FILE"
   ## A write session is short on purpose: it can switch a provider off, and the
   ## read cookie already lives for thirty days.
   AdminWriteSessionTtlS* = 43_200.0
@@ -2076,6 +2080,7 @@ type
     headers*: HttpHeaders
     bodyOverride*: string
     hasOverride*: bool
+    onRespond*: proc(status: int, headers: HttpHeaders, body: string)
 
   # One ref, so an async frame copies a pointer instead of the request's strings.
   Caller* = ref Request
@@ -2439,6 +2444,8 @@ proc respond*(request: Request | Caller, status: int,
   ## because every caller already awaits.
   if request.wire != nil:
     request.wire.respond(status, headers, body)
+  elif request.onRespond != nil:
+    request.onRespond(status, headers, body)
 
 proc sendFull(request: Request | Caller, code: int, contentType: string,
               body: string): Future[void] {.async.} =
@@ -4846,6 +4853,30 @@ proc adminDeniedBody*(): string =
   ## Fixed, with no parameter: nothing the caller sent can reach it.
   "{\"error\":{\"type\":\"unauthorized\",\"message\":\"admin token required\"}}"
 
+proc apiDeniedBody*(): string =
+  ## Fixed, with no parameter: nothing the caller sent can reach it.
+  "{\"error\":{\"type\":\"unauthorized\",\"message\":\"api token required\"}}"
+
+proc apiGate*(request: Request): bool =
+  ## Read per request so rotating the file needs no restart. When
+  ## KORI_API_TOKEN_FILE is unset or empty /v1/* stays open; when set it fails
+  ## closed on missing, unreadable or empty files and demands a matching bearer.
+  let path = getEnv(ApiTokenEnv)
+  if path.len == 0:
+    return true
+  var raw: string
+  try:
+    if not fileExists(path):
+      return false
+    raw = readFile(path)
+  except CatchableError:
+    return false
+  let token = raw.strip()
+  if token.len == 0:
+    return false
+  let bearer = bearerValue(request)
+  bearer.len > 0 and constantTimeEquals(token, bearer)
+
 const TooManyLoginsBody* =
   "{\"error\":{\"type\":\"too_many_requests\",\"message\":\"too many failed logins\"}}"
 
@@ -5454,8 +5485,8 @@ proc handleStatic(gateway: Gateway,
   # reachable without a credential, and a stylesheet carries no state.
   if isGatedPage(path):
     case gateway.adminGate(request)
-    of agNoToken: await respondGateMissing(request)
-    of agDenied: await respondGateDenied(request, page = true)
+    of agNoToken: await respondGateMissing(request); return
+    of agDenied: await respondGateDenied(request, page = true); return
     of agOk: discard
 
   let entry = gateway.staticFiles[path]
@@ -5467,12 +5498,30 @@ proc handleStatic(gateway: Gateway,
   # A HEAD gets the same headers and no body; the length is the body's.
   await request.respond(200, headers, entry.body)
 
+proc rawTargetPath*(uri: string): Option[string] =
+  ## Origin-form path parsed straight from the raw request-target so a URL
+  ## parser cannot decode `%2f` or strip a `//host` authority ahead of routing.
+  if uri.len == 0 or uri[0] != '/':
+    return none(string)
+  let stopAt = uri.find({'?', '#'})
+  let path = if stopAt >= 0: uri[0 ..< stopAt] else: uri
+  if path.contains("//") or path.contains("/..") or
+     path.contains('%') or path.contains('\\'):
+    return none(string)
+  for ch in path:
+    if ord(ch) < 0x20 or ord(ch) == 0x7f:
+      return none(string)
+  some(path)
+
 proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async.} =
   ## `sink` so the two proxy doors can take the caller's body away with a move
   ## instead of a copy. Everything else on this surface reads the request and
   ## answers with a small body of its own, so a plain `Request` is what those
   ## doors keep.
   let path = request.path
+  if path.find({'?', '#'}) >= 0 or rawTargetPath(path).isNone:
+    await respondJson(request, Http400, badRequestBody("invalid request path"))
+    return
   if path == "/healthz":
     if request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request, allow = "GET, HEAD")
@@ -5494,7 +5543,9 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
         await respondJson(request, Http200, healthzJson())
   elif path == "/v1/models":
     # P0: the model list. GET and HEAD, like every other read-only surface.
-    if request.httpMethod notin ["GET", "HEAD"]:
+    if not apiGate(request):
+      await respondJson(request, Http401, apiDeniedBody())
+    elif request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request, allow = "GET, HEAD")
     else:
       await respondJson(request, Http200, gateway.modelsJson())
@@ -5547,7 +5598,9 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
         else:
           await respondJson(request, Http404, notFoundBody())
   elif path == "/v1/chat/completions":
-    if request.httpMethod != "POST":
+    if not apiGate(request):
+      await respondJson(request, Http401, apiDeniedBody())
+    elif request.httpMethod != "POST":
       await respondMethodNotAllowed(request, allow = "POST")
     else:
       # The caller's body leaves this frame once, by move, and every hop below
@@ -5557,7 +5610,9 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
     # DEC-19. A second door with its own upstreams. A config that declares no
     # `systemone` block has no such route, and 404 is the honest answer: the
     # binary did not gain an endpoint because a caller asked for one.
-    if gateway.cfg.systemone.len == 0:
+    if not apiGate(request):
+      await respondJson(request, Http401, apiDeniedBody())
+    elif gateway.cfg.systemone.len == 0:
       await respondJson(request, Http404, notFoundBody())
     elif request.httpMethod != "POST":
       await respondMethodNotAllowed(request, allow = "POST")
@@ -5766,8 +5821,10 @@ proc fromWire(wire: QummyRequest): Request =
   ## body is not: `body` reads it out of `wire`, which stays alive for this call.
   result.wire = wire
   result.httpMethod = ownString(wire.httpMethod)
-  result.path = ownString(wire.path)
-  result.query = rawQuery(wire.uri)
+  let rawPath = rawTargetPath(wire.uri)
+  if rawPath.isSome:
+    result.path = ownString(rawPath.get)
+    result.query = rawQuery(wire.uri)
   result.headers = ownHeaders(wire.headers)
 
 proc runJob(gateway: Gateway, job: Job) {.async.} =

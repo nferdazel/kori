@@ -2,7 +2,7 @@
 # grades byte-wise, CLI flag forms and precedence, and config defaults. No socket
 # is opened here; the harness starts the real binary.
 
-import std/[hashes, json, options, os, posix, sequtils, strutils, tables, times]
+import std/[asyncdispatch, hashes, json, options, os, posix, sequtils, strutils, tables, times]
 
 import "../../apps/api/src/kori"
 import "../../apps/api/src/generated/static_files"
@@ -1871,6 +1871,155 @@ checkRaises "an override of a name no leg has is refused", ConfigError:
 checkRaises "an override of a model no alias maps is refused", ConfigError:
   discard loadConfigText("""{"legs":[{"name":"a","base_url":"http://127.0.0.1:1/v1"}],
     "overrides":{"models":{"typo":false}}}""", "override-model-typo.json")
+
+# ----------------------------------------------------------- security paths ---
+
+block:
+  # TR-01: rawTargetPath reads the raw origin-form path before any URL parser
+  # can decode `%2f` or strip a `//host` authority.
+  check "normal origin-form paths pass",
+    rawTargetPath("/") == some("/") and
+    rawTargetPath("/healthz") == some("/healthz") and
+    rawTargetPath("/v1/chat/completions") == some("/v1/chat/completions") and
+    rawTargetPath("/admin/state") == some("/admin/state")
+  check "query and fragment are stripped and percent-encoding in query is kept",
+    rawTargetPath("/admin/log?route=a%20b&limit=5") == some("/admin/log") and
+    rawTargetPath("/healthz?x=%2f#frag") == some("/healthz") and
+    rawTargetPath("/?a=%20") == some("/")
+  for bad in [
+    "", "v1/models", "http://evil/v1/models", "?a=1", "#frag",
+    "//", "//x/v1/chat/completions", "//x/healthz", "/v1//models",
+    "/v1%2fchat%2fcompletions", "/v1%2Fmodels", "/admin%2fstate",
+    "/v1/models%00", "/%2e%2e/admin/state",
+    "/..", "/../admin/state", "/v1/../admin/state", "/v1/models/..",
+    "/v1\\models", "/v1/models\x00", "/v1/models\x1f", "/v1/models\x7f"
+  ]:
+    check "rawTargetPath rejects " & escape(bad), rawTargetPath(bad).isNone
+
+block:
+  # AU-01: KORI_API_TOKEN_FILE is opt-in open when unset/empty and fail-closed
+  # when set, checked per request with constant-time compare.
+  proc apiReq(pairs: openArray[(string, string)] = []): Request =
+    Request(httpMethod: "GET", path: "/v1/models", headers: newHttpHeaders(pairs))
+
+  delEnv(ApiTokenEnv)
+  check "apiGate stays open when KORI_API_TOKEN_FILE is unset",
+    apiGate(apiReq())
+  putEnv(ApiTokenEnv, "")
+  check "apiGate stays open when KORI_API_TOKEN_FILE is empty",
+    apiGate(apiReq())
+
+  let tokenFile = scratch / "api.token"
+  putEnv(ApiTokenEnv, tokenFile)
+  check "apiGate fails closed when token file is missing",
+    not apiGate(apiReq([("Authorization", "Bearer anything")]))
+  writeFile(tokenFile, "")
+  check "apiGate fails closed when token file is empty",
+    not apiGate(apiReq([("Authorization", "Bearer ")]))
+  writeFile(tokenFile, "  \t\r\n")
+  check "apiGate fails closed when token file is whitespace-only",
+    not apiGate(apiReq([("Authorization", "Bearer anything")]))
+  putEnv(ApiTokenEnv, scratch)
+  check "apiGate fails closed when token path is a directory",
+    not apiGate(apiReq([("Authorization", "Bearer anything")]))
+
+  putEnv(ApiTokenEnv, tokenFile)
+  writeFile(tokenFile, "  api-s3cret-tok\r\n")
+  check "apiGate refuses missing bearer", not apiGate(apiReq())
+  check "apiGate refuses wrong bearer",
+    not apiGate(apiReq([("Authorization", "Bearer wrong")]))
+  check "apiGate refuses prefix of token",
+    not apiGate(apiReq([("Authorization", "Bearer api-s3cret")]))
+  check "apiGate refuses non-bearer scheme",
+    not apiGate(apiReq([("Authorization", "Basic YXBp")]))
+  check "apiGate accepts exact bearer (case-insensitive scheme)",
+    apiGate(apiReq([("Authorization", "Bearer api-s3cret-tok")])) and
+    apiGate(apiReq([("Authorization", "bearer api-s3cret-tok")]))
+  writeFile(tokenFile, "rotated-tok\n")
+  check "apiGate reads token rotation without restart",
+    not apiGate(apiReq([("Authorization", "Bearer api-s3cret-tok")])) and
+    apiGate(apiReq([("Authorization", "Bearer rotated-tok")]))
+  check "apiDeniedBody is fixed JSON",
+    apiDeniedBody() ==
+      "{\"error\":{\"type\":\"unauthorized\",\"message\":\"api token required\"}}"
+  delEnv(ApiTokenEnv)
+
+block:
+  # End-to-end dispatch checks for TR-01, AU-01 (gate before method check), and
+  # AU-03 (handleStatic emits exactly one response on gate denial/missing).
+  var cfg = Config(listenHost: "127.0.0.1", listenPort: 4011,
+                   logPath: scratch / "sec-dispatch.jsonl")
+  cfg.legs = @[legSpec("leg-a", lrPrimary)]
+  let gateway = newGateway(cfg, RequestLog(fd: -1), "127.0.0.1:4011")
+
+  type Captured = tuple[status: int, headers: typeof(newHttpHeaders()), body: string]
+  proc runDispatch(httpMethod, path: string,
+                   headers: openArray[(string, string)] = []): seq[Captured] =
+    var seen: seq[Captured]
+    var req = Request(httpMethod: httpMethod, path: path,
+                      headers: newHttpHeaders(headers))
+    req.onRespond = proc(status: int, h: typeof(newHttpHeaders()), body: string) =
+      seen.add (status, h, body)
+    waitFor gateway.dispatch(req)
+    seen
+
+  # TR-01 via routeRequest
+  for bad in ["", "/v1%2fchat%2fcompletions", "//x/v1/chat/completions",
+              "/admin%2fstate", "/../admin/state", "/v1/models?x=1"]:
+    let res = runDispatch("GET", bad)
+    check "dispatch returns single 400 for " & escape(bad),
+      res.len == 1 and res[0].status == 400 and res[0].body.contains("\"bad_request\"")
+
+  # AU-01 via routeRequest: gate runs before method checks on all three /v1/* routes
+  let apiFile = scratch / "dispatch-api.token"
+  writeFile(apiFile, "dispatch-api-tok\n")
+  putEnv(ApiTokenEnv, apiFile)
+  let unauthChat = runDispatch("GET", "/v1/chat/completions")
+  check "unauthenticated GET /v1/chat/completions is 401 (before 405) with security headers",
+    unauthChat.len == 1 and unauthChat[0].status == 401 and
+    unauthChat[0].body == apiDeniedBody() and
+    headerValues(unauthChat[0].headers, "Cache-Control") == @["no-store"] and
+    headerValues(unauthChat[0].headers, "X-Content-Type-Options") == @["nosniff"]
+  let authChatGet = runDispatch("GET", "/v1/chat/completions",
+                                [("Authorization", "Bearer dispatch-api-tok")])
+  check "authenticated GET /v1/chat/completions reaches 405",
+    authChatGet.len == 1 and authChatGet[0].status == 405
+  let unauthModels = runDispatch("POST", "/v1/models")
+  check "unauthenticated POST /v1/models is 401 (before 405)",
+    unauthModels.len == 1 and unauthModels[0].status == 401
+  let authModels = runDispatch("GET", "/v1/models",
+                               [("Authorization", "Bearer dispatch-api-tok")])
+  check "authenticated GET /v1/models is 200",
+    authModels.len == 1 and authModels[0].status == 200
+  let unauthSo = runDispatch("GET", "/v1/systemone")
+  check "unauthenticated GET /v1/systemone is 401 even when unconfigured",
+    unauthSo.len == 1 and unauthSo[0].status == 401
+  let authSo = runDispatch("GET", "/v1/systemone",
+                           [("Authorization", "Bearer dispatch-api-tok")])
+  check "authenticated GET /v1/systemone reaches 404 when unconfigured",
+    authSo.len == 1 and authSo[0].status == 404
+  delEnv(ApiTokenEnv)
+
+  # AU-03 via handleStatic: missing/denied admin gate must return without a
+  # second 200 response carrying the static HTML body.
+  let adminFile = scratch / "dispatch-admin.token"
+  putEnv(AdminTokenEnv, scratch / "no-such-admin.token")
+  let noTok = runDispatch("GET", "/")
+  check "handleStatic emits single 404 when admin token is missing",
+    noTok.len == 1 and noTok[0].status == 404
+  writeFile(adminFile, "dispatch-admin-tok\n")
+  putEnv(AdminTokenEnv, adminFile)
+  let deniedJson = runDispatch("GET", "/")
+  check "handleStatic emits single 401 when denied for non-HTML caller",
+    deniedJson.len == 1 and deniedJson[0].status == 401
+  let deniedHtml = runDispatch("GET", "/", [("Accept", "text/html")])
+  check "handleStatic emits single 302 when denied for HTML caller",
+    deniedHtml.len == 1 and deniedHtml[0].status == 302
+  let allowed = runDispatch("GET", "/",
+                            [("Authorization", "Bearer dispatch-admin-tok")])
+  check "handleStatic emits single 200 when admin gate allows",
+    allowed.len == 1 and allowed[0].status == 200
+  delEnv(AdminTokenEnv)
 
 # --------------------------------------------------------------------- report ---
 
