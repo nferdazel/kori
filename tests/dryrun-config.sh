@@ -404,6 +404,70 @@ else
   printf 'SKIP  not a git checkout; the ignore rules were not checked\n'
 fi
 
+# ── scenario 16: control chars in values are rejected cleanly (OP-06) ──────
+OUT7="$ROOT/etc7/config.json"
+mkdir -p "$ROOT/etc7"
+for kind in tab cr esc; do
+  case "$kind" in
+    tab) bad_val=$'cc-SENTINEL-ctrl\tbad' ;;
+    cr)  bad_val=$'cc-SENTINEL-ctrl\rbad' ;;
+    esc) bad_val=$'cc-SENTINEL-ctrl\033bad' ;;
+  esac
+  {
+    printf 'KORI_COMMANDCODE_API_KEY=%s\n' "$bad_val"
+    printf 'KORI_SINARCLOUD_API_KEY=%s\n' "$SENTINEL_SC"
+    printf 'KORI_OPENCODE_GO_API_KEY=%s\n' "$SENTINEL_GO"
+    printf 'KORI_OPENCODE_SESSION=%s\n' "$SENTINEL_SES"
+  } >"$ROOT/values-$kind.env"
+  chmod 600 "$ROOT/values-$kind.env"
+  bash "$FILL" --values "$ROOT/values-$kind.env" --out "$OUT7" 2>"$ROOT/stderr"
+  rc=$?
+  [ "$rc" != "0" ] && pass "control char ($kind) exits non-zero ($rc)" \
+    || fail "control char ($kind) was accepted"
+  grep -q 'control characters' "$ROOT/stderr" && pass "control char ($kind) refusal names the cause" \
+    || fail "control char ($kind) refusal wrong: $(cat "$ROOT/stderr")"
+  grep -qF 'cc-SENTINEL-ctrl' "$ROOT/stderr" && fail "control char ($kind) echoed the secret" \
+    || pass "control char ($kind) did not echo the secret"
+  [ -e "$OUT7" ] && fail "control char ($kind) wrote a config" \
+    || pass "control char ($kind) wrote nothing"
+done
+
+# Optional unused keys left unset ($UNSET=\001 internally) must NOT trip the control-char check.
+{
+  printf 'KORI_COMMANDCODE_API_KEY=%s\n' "$SENTINEL_CC"
+  printf 'KORI_SINARCLOUD_API_KEY=%s\n' "$SENTINEL_SC"
+  printf 'KORI_OPENCODE_GO_API_KEY=%s\n' "$SENTINEL_GO"
+  printf 'KORI_OPENCODE_SESSION=%s\n' "$SENTINEL_SES"
+} >"$ROOT/values-4key.env"
+chmod 600 "$ROOT/values-4key.env"
+bash "$FILL" --values "$ROOT/values-4key.env" --out "$OUT7" 2>"$ROOT/stderr"
+rc=$?
+[ "$rc" = "0" ] && pass "4-key values file (unused keys unset) exits 0" \
+  || fail "4-key values file failed ($rc): $(cat "$ROOT/stderr")"
+
+# ── scenario 17: subst replaces ALL occurrences on one line + escapes \"/\\/& ─
+OUT8="$ROOT/etc8/config.json"
+mkdir -p "$ROOT/etc8"
+cat >"$ROOT/multi-template.json" <<'EOF'
+{"base_url": "https://example.test", "k1": "__KORI_COMMANDCODE_API_KEY__", "k2": "__KORI_COMMANDCODE_API_KEY__", "k3": "__KORI_SINARCLOUD_API_KEY__"}
+EOF
+SPECIAL_CC='cc\"&\\tail'
+{
+  printf 'KORI_COMMANDCODE_API_KEY=%s\n' "$SPECIAL_CC"
+  printf 'KORI_SINARCLOUD_API_KEY=%s\n' "$SENTINEL_SC"
+} >"$ROOT/values-multi.env"
+chmod 600 "$ROOT/values-multi.env"
+bash "$FILL" --values "$ROOT/values-multi.env" --template "$ROOT/multi-template.json" --out "$OUT8" \
+  2>"$ROOT/stderr"
+rc=$?
+[ "$rc" = "0" ] && pass "multi-placeholder line exits 0" || fail "multi-placeholder line failed ($rc): $(cat "$ROOT/stderr")"
+grep -q '__KORI_' "$OUT8" && fail "second placeholder on same line survived: $(cat "$OUT8")" \
+  || pass "all placeholders on a single line were replaced"
+EXPECTED_LINE='{"base_url": "https://example.test", "k1": "cc\\\"&\\\\tail", "k2": "cc\\\"&\\\\tail", "k3": "'"$SENTINEL_SC"'"}'
+[ "$(cat "$OUT8")" = "$EXPECTED_LINE" ] \
+  && pass "multi-placeholder escaping matches exact JSON literal" \
+  || fail "unexpected multi-placeholder output: $(cat "$OUT8")"
+
 printf '\n%s\n' "artifacts: $ROOT"
 if [ "$FAILS" -eq 0 ]; then
   printf 'RESULT: all scenarios passed\n'

@@ -32,3 +32,18 @@ updates:
       prefix: "chore"
     labels:
       - dependencies
+
+  # Keep the pinned Debian base image digest in apps/api/Dockerfile moving in review.
+  - package-ecosystem: docker
+    directory: "/apps/api"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      docker:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore"
+    labels:
+      - dependencies

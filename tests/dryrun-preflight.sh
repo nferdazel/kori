@@ -297,6 +297,42 @@ reset_host
 rc="$(run)"
 [ "$rc" = "0" ] && pass "cosign present keeps the clean host green" || fail "cosign stub reddened the clean host"
 
+# ── scenario 17: KORI_EDGE_TOKEN in env file warns (informational, no leak) ─
+reset_host
+export FAKE_TOKEN="tok-preflight-secret-999"
+rc="$(run)"
+[ "$rc" = "0" ] && pass "KORI_EDGE_TOKEN in env file does not block" \
+  || fail "KORI_EDGE_TOKEN in env file blocked with $rc"
+grep -q '^WARN  env tokens ' "$ROOT/out.txt" && pass "KORI_EDGE_TOKEN in env file emits WARN" \
+  || fail "KORI_EDGE_TOKEN in env file did not warn"
+grep -q 'tok-preflight-secret-999' "$ROOT/out.txt" && fail "env tokens warning printed secret" \
+  || pass "env tokens warning never prints the secret"
+unset FAKE_TOKEN
+
+reset_host
+printf 'KORI_EDGE_TOKEN=\n' >"$APP_DIR/env/kori-prod.env"
+chmod 600 "$APP_DIR/env/kori-prod.env"
+rc="$(run)"
+[ "$rc" = "0" ] && pass "empty KORI_EDGE_TOKEN exits 0" || fail "empty KORI_EDGE_TOKEN exited $rc"
+grep -q '^PASS  env tokens ' "$ROOT/out.txt" && pass "empty KORI_EDGE_TOKEN passes env tokens check" \
+  || fail "empty KORI_EDGE_TOKEN did not pass env tokens check"
+
+# ── scenario 18: /etc/kori host dir ($APP_DIR/etc) mode 0700 check ─────────
+reset_host
+mkdir -p "$APP_DIR/etc"
+chmod 700 "$APP_DIR/etc"
+rc="$(run)"
+[ "$rc" = "0" ] && pass "etc dir 0700 exits 0" || fail "etc dir 0700 exited $rc"
+grep -q '^PASS  etc dir .*mode 700' "$ROOT/out.txt" && pass "etc dir 0700 reported PASS" \
+  || fail "etc dir 0700 not reported PASS"
+
+chmod 755 "$APP_DIR/etc"
+rc="$(run)"
+[ "$rc" = "0" ] && pass "etc dir 0755 warns without blocking" || fail "etc dir 0755 blocked with $rc"
+grep -q '^WARN  etc dir .*mode 755' "$ROOT/out.txt" && pass "etc dir 0755 reported WARN" \
+  || fail "etc dir 0755 not reported WARN"
+rm -rf "${APP_DIR:?}/etc"
+
 printf '\n%s\n' "artifacts: $ROOT"
 if [ "$FAILS" -eq 0 ]; then
   printf 'RESULT: all scenarios passed\n'

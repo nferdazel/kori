@@ -14,12 +14,11 @@
 # produce different runtimes; the digests are the ones already used by the house images and
 # must be bumped in review, not automatically.
 
-# DEBIAN_DIGEST is the index digest the house images already pin (cbs apps/api/Dockerfile,
-# 21 Oct 2026) — copied, not invented.
-ARG DEBIAN_DIGEST=sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+# Both FROM lines inline the index digest (cbs apps/api/Dockerfile, 21 Oct 2026) directly
+# instead of via ARG so Dependabot's docker updater can read and bump the digest in review.
 
 # ── stage 1: nim ────────────────────────────────────────────────────────────
-FROM debian:bookworm-slim@${DEBIAN_DIGEST} AS build
+FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS build
 
 # Nim tarball is verified, not trusted: a swapped tarball builds "successfully" with code that
 # is not ours. NIM_SHA256 has no default on purpose — read it from nim-lang.org/download and
@@ -61,10 +60,13 @@ RUN v="$KORI_REVISION"; \
 ENV KORI_REVISION=${KORI_REVISION}
 
 COPY . .
-RUN nim c -d:release --mm:orc --threads:on --hints:off --out:/out/kori apps/api/src/kori.nim
+RUN nim c -d:release --mm:orc --threads:on --hints:off \
+  --passC:"-fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE" \
+  --passL:"-Wl,-z,relro,-z,now -pie" \
+  --out:/out/kori apps/api/src/kori.nim
 
 # ── stage 2: runtime ────────────────────────────────────────────────────────
-FROM debian:bookworm-slim@${DEBIAN_DIGEST} AS runtime
+FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS runtime
 
 # libssl3 + ca-certificates: the gateway dials providers over TLS. Without them the binary starts
 # and every leg fails at the first handshake, which reads as a provider outage.

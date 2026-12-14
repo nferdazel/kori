@@ -9,8 +9,7 @@
 #
 # It changes nothing: no podman build, no systemctl start/restart, no network request beyond a
 # loopback connect probe. The only file it may create is the deploy lock it takes and releases
-# (see the lock probe below), and the env file is read for its mode and ownership only — the
-# contents are never printed.
+# (see the lock probe below), and values from the env file are never printed.
 #
 # Exit: 0 = no FAIL (WARNs allowed), 1 = at least one FAIL, 2 = bad usage.
 #
@@ -231,12 +230,30 @@ fi
 if [ -f "$ENV_FILE" ]; then
   mode="$(stat -c '%a' "$ENV_FILE" 2>/dev/null || stat -f '%Lp' "$ENV_FILE" 2>/dev/null || printf '?')"
   if [ "$mode" = "600" ]; then
-    pass "env file" "present, mode 600 (contents not read)"
+    pass "env file" "present, mode 600 (values never printed)"
   else
     bad "env file" "mode ${mode} — must be 600, it holds the edge token"
   fi
+  # Informational: EnvironmentFile= exposes env vars to the container process environment.
+  if grep -qE '^[[:space:]]*KORI_EDGE_TOKEN[[:space:]]*=[[:space:]]*[^[:space:]#]' "$ENV_FILE" 2>/dev/null; then
+    warn "env tokens" "KORI_EDGE_TOKEN in $ENV_FILE is also passed into the container env (EnvironmentFile=)"
+  else
+    pass "env tokens" "no KORI_EDGE_TOKEN value set in $ENV_FILE"
+  fi
 else
   bad "env file" "$ENV_FILE missing — the deploy dies at the env gate"
+fi
+
+ETC_DIR="$APP_DIR/etc"
+if [ -d "$ETC_DIR" ]; then
+  etc_mode="$(stat -c '%a' "$ETC_DIR" 2>/dev/null || stat -f '%Lp' "$ETC_DIR" 2>/dev/null || printf '?')"
+  if [ "$etc_mode" = "700" ]; then
+    pass "etc dir" "$ETC_DIR mode 700 (/etc/kori)"
+  else
+    warn "etc dir" "$ETC_DIR mode ${etc_mode} — should be 0700 (holds /etc/kori credentials)"
+  fi
+else
+  warn "etc dir" "$ETC_DIR missing — deploy-vps.sh creates it 0700 (create 0700 before kori-config.sh)"
 fi
 
 if [ -d "$APP_DIR/src/.git" ]; then

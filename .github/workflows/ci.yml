@@ -32,7 +32,9 @@ concurrency:
 
 env:
   NIM_VERSION: "2.4.2"
+  NIM_SHA256: "0ee5b16e81852a956d4fddb4aa44b5958c645c992132fa43be45f489573ee325"
   SHELLCHECK_VERSION: "v0.10.0"
+  SHELLCHECK_SHA256: "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87"
 
 jobs:
 
@@ -75,11 +77,14 @@ jobs:
       - name: Install Nim
         env:
           NIM_VERSION: ${{ env.NIM_VERSION }}
+          NIM_SHA256: ${{ env.NIM_SHA256 }}
         run: |
           set -eu
           curl -fsSL "https://nim-lang.org/download/nim-${NIM_VERSION}-linux_x64.tar.xz" -o /tmp/nim.tar.xz
+          printf '%s  /tmp/nim.tar.xz\n' "$NIM_SHA256" | sha256sum -c -
           mkdir -p "$HOME/nim"
           tar -xJf /tmp/nim.tar.xz -C "$HOME/nim" --strip-components=1
+          rm -f /tmp/nim.tar.xz
           echo "$HOME/nim/bin" >> "$GITHUB_PATH"
 
       # No dashboard build here: apps/web/dist is committed, and the binary embeds it. What this
@@ -199,6 +204,41 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # NIM_SHA256 has no default in apps/api/Dockerfile on purpose: the build must fail here,
+      # loudly, rather than trust whatever nim-lang.org serves today. The value was read once and
+      # is bumped in review, never automatically.
+      #   NIM_SHA256   https://nim-lang.org/download/nim-2.4.2-linux_x64.tar.xz.sha256
+      # Build into the local Docker daemon first so Trivy scans the exact runtime image on every PR
+      # and push BEFORE logging in to GHCR, pushing, signing, or tagging.
+      - name: Build image for scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: kori-api:scan
+          build-args: |
+            NIM_SHA256=${{ env.NIM_SHA256 }}
+            KORI_REVISION=${{ steps.short.outputs.sha7 }}
+          # The host compares this label with the commit it reset to before it rotates :local.
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          # mode=min: 2026-11-26 run 45793935946 died in the GHA cache export, so cosign never ran.
+          cache-to: type=gha,mode=min
+
+      - name: Scan image for CVEs (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: kori-api:scan
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
       - name: Log in to GHCR
         if: github.event_name == 'push'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -207,33 +247,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # NIM_SHA256 has no default in apps/api/Dockerfile on purpose: the build must fail here,
-      # loudly, rather than trust whatever nim-lang.org serves today. The value was read once and
-      # is bumped in review, never automatically.
-      #   NIM_SHA256   https://nim-lang.org/download/nim-2.4.2-linux_x64.tar.xz.sha256
       # F2-5: this step used to write :sha-<7> and :main itself, so a tag was pullable before
       # cosign had signed anything. On 2026-11-26 run 45793935946 the run died in the cache
       # export after that push, cosign never ran, and sha-c6f0a65 stayed unsigned for 42 minutes.
-      # Now the manifest is pushed by digest with no tag, and the tags are created further down,
-      # from this digest, only after the signature exists.
-      - name: Build and push by digest
+      # Now the manifest is pushed by digest with no tag (reusing local BuildKit cache from above),
+      # and the tags are created further down, from this digest, only after the signature exists.
+      - name: Push by digest
         id: push
+        if: github.event_name == 'push'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: apps/api/Dockerfile
           platforms: linux/amd64
-          # cacheonly on a pull request: the same build runs and nothing is pushed.
-          outputs: ${{ github.event_name == 'push' && 'type=image,name=ghcr.io/nferdazel/kori-api,push-by-digest=true,name-canonical=true,push=true' || 'type=cacheonly' }}
+          outputs: type=image,name=ghcr.io/nferdazel/kori-api,push-by-digest=true,name-canonical=true,push=true
           build-args: |
-            NIM_SHA256=0ee5b16e81852a956d4fddb4aa44b5958c645c992132fa43be45f489573ee325
+            NIM_SHA256=${{ env.NIM_SHA256 }}
             KORI_REVISION=${{ steps.short.outputs.sha7 }}
-          # The host compares this label with the commit it reset to before it rotates :local.
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
-          # mode=min: 2026-11-26 run 45793935946 died in the GHA cache export, so cosign never ran.
-          cache-to: type=gha,mode=min
 
       - name: Install cosign
         if: github.event_name == 'push'
@@ -327,6 +360,8 @@ jobs:
     timeout-minutes: 15
     env:
       GITLEAKS_VERSION: 8.30.1
+      # Verified against official gitleaks_8.30.1_checksums.txt
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,8 +374,10 @@ jobs:
       - name: Install gitleaks
         run: |
           set -eu
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin gitleaks
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          printf '%s  /tmp/gitleaks.tar.gz\n' "$GITLEAKS_SHA256" | sha256sum -c -
+          sudo tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          rm -f /tmp/gitleaks.tar.gz
           gitleaks version
 
       - name: Scan the full history
@@ -366,6 +403,7 @@ jobs:
       - name: Install shellcheck
         env:
           SHELLCHECK_VERSION: ${{ env.SHELLCHECK_VERSION }}
+          SHELLCHECK_SHA256: ${{ env.SHELLCHECK_SHA256 }}
         run: |
           set -eu
           DEST="$HOME/.cache/kori-shellcheck"
@@ -374,8 +412,10 @@ jobs:
             echo "shellcheck restored from cache"
           else
             curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" -o /tmp/shellcheck.tar.xz
+            printf '%s  /tmp/shellcheck.tar.xz\n' "$SHELLCHECK_SHA256" | sha256sum -c -
             tar -xJf /tmp/shellcheck.tar.xz -C /tmp
             install -m 0755 "/tmp/shellcheck-${SHELLCHECK_VERSION}/shellcheck" "$DEST/shellcheck"
+            rm -rf /tmp/shellcheck.tar.xz "/tmp/shellcheck-${SHELLCHECK_VERSION}"
           fi
           echo "$DEST" >> "$GITHUB_PATH"
           "$DEST/shellcheck" --version

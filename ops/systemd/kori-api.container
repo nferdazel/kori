@@ -60,7 +60,9 @@ Pull=never
 AutoUpdate=local
 EnvironmentFile=/srv/qouver/apps/kori/env/kori-prod.env
 Volume=/srv/qouver/apps/kori/etc:/etc/kori:rw,Z
-Volume=/srv/qouver/apps/kori/logs:/var/log/kori:z
+Volume=/srv/qouver/apps/kori/logs:/var/log/kori:rw,Z
+# Optional read-only auth mount if token files (admin.token, api.token) are split out of /etc/kori:
+# Volume=/srv/qouver/apps/kori/auth:/etc/kori-auth:ro,Z
 Exec=--config=/etc/kori/config.json --port=8787 --address=0.0.0.0 --log=/var/log/kori/requests.jsonl
 NoNewPrivileges=true
 DropCapability=ALL
@@ -86,6 +88,8 @@ PrivateTmp=true
 # 7 MiB and ~15x before the per-frame copies were removed; pages are not returned afterwards):
 # 16 MiB of body is ~160 MB peak, so 1G holds several of them in flight and still fails a leak.
 MemoryMax=1G
+MemorySwapMax=0
+CPUQuota=150%
 
 [Install]
 WantedBy=default.target
