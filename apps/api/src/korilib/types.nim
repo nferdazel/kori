@@ -63,6 +63,8 @@ const
   HeaderDeadlineNonStreamMs* = 90_000
   ChunkIdleMs* = 120_000
   TotalNonStreamMs* = 300_000
+  TotalStreamMs* = 600_000        ## 10 min default ceiling for streaming responses (UP-01)
+  MaxStreamBytes* = 67_108_864    ## 64 MiB default byte cap for streaming responses (UP-01)
 
   # Slice 6. A container stop is a SIGTERM and podman waits 10 s before it
   # escalates to SIGKILL, so the listener closes at once, the requests already in
@@ -77,6 +79,8 @@ const
   ## Waiting requests past the ceiling. Above this the caller gets a 503 instead of
   ## another body held in the heap.
   MaxQueuedRequests* = 4 * WorkerThreads
+  ## Reserves 8 worker slots for /healthz and /admin/* (UP-01).
+  ProxyInFlightCap* = WorkerThreads - 8
   ## Whole-body deadline: 16 MiB in 60 s is about 2 Mbit/s.
   BodyTimeoutS* = 60.0
   ## Keep-alive, above Caddy's idle so a scrape reuses the connection.
@@ -187,6 +191,8 @@ const
   ## owner out with five wrong tokens every five minutes.
   MaxAdminLoginFailures* = 5
   AdminLoginWindowS* = 300.0
+  MaxTrackedIps* = 4096           ## bounded per-IP auth failure map (AU-02)
+  MaxTarpitInFlight* = 8          ## cap concurrent progressive auth delays (AU-02)
   ## A login body is two short strings. The HTTP layer has already read the body by the
   ## time the handler runs, so this cap does not limit the read; it stops an oversized
   ## body from reaching parseJson. The gateway's own body limit bounds the read.
@@ -262,10 +268,12 @@ const
   ## Every leg skipped for effort is a client error with a body that names the
   ## value, the same shape `unknown_alias` uses: the caller can fix it.
   TokenEffortUnsupported* = "effort_unsupported"
+  TokenBudgetExceeded* = "budget_exceeded"
 
   ## D8: a page is a tail, never the whole file. 5,000 lines is the scan budget.
   LogScanBudget* = 5000
   LogTailBlock* = 8192
+  MaxLogScanBytes* = 8_388_608    ## 8 MiB byte scan cap for readLogTail (AU-05)
 
   ## The row projection. `alias`, `effort_clamped` and `cost_usd` are last and are
   ## only there when the line carries them: a request that named a provider id,
@@ -336,6 +344,19 @@ type
     weight*: int              ## DEC-28: its share of the pick when `systemone_balance` is on
     enabled*: bool
 
+  GuardConfig* = object
+    maxUsdPerHour*: float
+    maxUsdPerDay*: float
+    maxRequestsPerMinute*: int
+
+  GuardSample* = object
+    at*: float
+    costUsd*: float
+
+  PooledConn* = object
+    socket*: AsyncSocket
+    expiresAt*: float
+
   Config* = object
     listenHost*: string
     listenPort*: int
@@ -355,6 +376,11 @@ type
     headerStreamPerKiBMs*: int
     headerStreamMaxMs*: int
     headerNonStreamMs*: int
+    totalStreamMs*: int
+    maxStreamBytes*: int
+    guard*: GuardConfig
+    trustProxyHeaders*: bool
+    hasTrustProxyHeaders*: bool
     # DEC-27. The dashboard's switches, kept in their own block so the leg objects
     # (and every credential byte among them) are never rewritten by a toggle.
     overridesLegs*: Table[string, bool]
@@ -407,6 +433,7 @@ type
     ## pick's credit, because `balance` now selects the first System One leg.
     attempted*: bool
     coolingUntil*: float
+    probeInFlight*: bool        ## one half-open probe at a time
     lastFailureClass*: string
     lastFailureAt*: string
     lastSuccessAt*: string
@@ -446,6 +473,7 @@ type
     latency*: seq[int]           ## bucket counts, LatencyBucketsMs.len + 1 for +Inf
     latencySumMs*: float
     latencyCount*: int
+    budgetExceededTotal*: int
 
   RefreshOutcome* = object
     ok*: bool
@@ -482,6 +510,12 @@ type
     # Window tallies, in-flight drain counter, and Prometheus metrics.
     requests*: int
     inFlight*: int             ## requests being served right now; read by the drain
+    proxyInFlight*: int
+    activeSockets*: seq[AsyncSocket]
+    idleConns*: Table[string, seq[PooledConn]]
+    transportMetrics*: proc(): string
+    recentLogs*: seq[JsonNode]
+    guardSamples*: seq[GuardSample]
     failoverAvailability*: int
     failoverCapacity*: int
     tokensInTotal*: int
@@ -496,6 +530,10 @@ type
     # session table on purpose, and nothing here is written to disk or logged.
     sessions*: Table[string, AdminSession]  ## session id -> expiry, scope, token
     loginFailures*: seq[float]        ## epochs of the read-token failures in the window
+    loginFailuresByIp*: Table[string, seq[float]]
+    tarpitInFlight*: int
+    authAuditLastLog*: float
+    authAuditSuppressed*: int
     # DEC-27. What the write surface has done since the process started. Counters
     # only: no token, no session id, no config value a caller sent.
     adminWrites*: int
@@ -559,6 +597,7 @@ type
     httpMethod*: string
     path*: string
     query*: string
+    remoteIp*: string
     headers*: HttpHeaders
     bodyOverride*: string
     hasOverride*: bool
@@ -575,6 +614,7 @@ type
     model*: string
     effort*: string
     stream*: bool
+    hasStreamOptions*: bool
 
   EffortDecision* = object
     ## What one leg should do with the caller's effort. `skip` means the leg cannot
