@@ -143,12 +143,13 @@ jobs:
   gate:
     name: Gate
     if: always()
-    needs: [preflight, nim, security, ops]
+    needs: [preflight, nim, image-web, security, ops]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       R_CONTRACT: ${{ needs.preflight.result }}
       R_NIM: ${{ needs.nim.result }}
+      R_WEB: ${{ needs.image-web.result }}
       R_SECURITY: ${{ needs.security.result }}
       R_OPS: ${{ needs.ops.result }}
     steps:
@@ -156,7 +157,7 @@ jobs:
         shell: bash
         run: |
           fail=0
-          for r in "$R_CONTRACT" "$R_NIM" "$R_SECURITY" "$R_OPS"; do
+          for r in "$R_CONTRACT" "$R_NIM" "$R_WEB" "$R_SECURITY" "$R_OPS"; do
             [ "$r" = "success" ] || { echo "required job: $r"; fail=1; }
           done
           exit "$fail"
@@ -262,7 +263,7 @@ jobs:
             "${image}@${DIGEST}"
           for tag in "sha-${SHA7}" main; do
             cosign verify "${image}:${tag}" \
-              --certificate-identity-regexp "^https://github.com/nferdazel/kori/" \
+              --certificate-identity "https://github.com/nferdazel/kori/.github/workflows/ci.yml@refs/heads/main" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
             echo "::notice::${image}:${tag} resolves to the signed digest ${DIGEST}"
           done
@@ -275,8 +276,7 @@ jobs:
   # lockfile passes an audit. Nothing is pushed from here.
   image-web:
     name: "Web: build and dist drift check"
-    needs: [gate]
-    if: always() && needs.gate.result == 'success'
+    needs: [preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -385,7 +385,7 @@ jobs:
       # Same file list as ./task ops. A local gate that reds on a file CI never lints is drift in
       # the wrong direction: `task` and tools/gen-version.sh were missing here until 2026-11-21.
       - name: Shellcheck
-        run: shellcheck -S warning -x ops/scripts/*.sh tools/gen-version.sh tools/gen-static.sh tests/dryrun-*.sh task
+        run: shellcheck -S warning -x ops/scripts/*.sh tools/gen-version.sh tools/gen-static.sh tools/phase2-metrics.sh tests/dryrun-*.sh task
 
       - name: "Deploy dry run (ref guard, lock, retag, rollback)"
         run: bash tests/dryrun-deploy.sh
@@ -409,3 +409,6 @@ jobs:
       # harness runs the script against a real bare origin and asserts nothing reached it.
       - name: "Release dry run (--push refused off main, publishes on main)"
         run: bash tests/dryrun-release.sh
+
+      - name: "Phase 2 metrics dry run (prompt buckets, percentiles, header_timeout)"
+        run: bash tests/dryrun-phase2.sh
