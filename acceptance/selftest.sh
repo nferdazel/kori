@@ -287,13 +287,13 @@ assert_eq "with no override the fixture lives in RUN" "$(admin_token_path)" "$RU
 # be mistaken for it.
 cat >"$RUN/sc.head" <<'HEAD'
 HTTP/1.1 204 No Content
-Set-Cookie: kori_admin=abc-DEF_123; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=2592000
-X-Cookie: kori_admin=decoy
+Set-Cookie: __Host-kori_admin=abc-DEF_123; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=604800
+X-Cookie: __Host-kori_admin=decoy
 HEAD
 assert_eq "the cookie value is read from Set-Cookie, not the decoy" \
   "$(gate_cookie_value "$RUN/sc.head")" "abc-DEF_123"
 assert_eq "a header is read by name, case-insensitively" \
-  "$(gate_header "$RUN/sc.head" set-cookie | cut -c1-20)" "kori_admin=abc-DEF_1"
+  "$(gate_header "$RUN/sc.head" set-cookie | cut -c1-27)" "__Host-kori_admin=abc-DEF_1"
 assert_eq "an absent header reads as empty" "$(gate_header "$RUN/sc.head" Location)" ""
 cat >"$RUN/sc-none.head" <<'HEAD'
 HTTP/1.1 401 Unauthorized

@@ -2486,6 +2486,33 @@ block:
     rGw.reloadConfig() and rGw.legs[0].keyCooling.len == 2 and
     rGw.legs[0].keyCooling[0] > epochTime()
 
+block:
+  # AR-05: performance & bound regression checks for O(N) readLogTail and zero-DOM chatFacts.
+  var lines6k = newStringOfCap(6000 * 170)
+  for i in 0 ..< 6000:
+    lines6k.add requestLogLine("2026-12-14T10:00:00Z", "leg-a", 200, i,
+                               some(10), some(5), "", "", false)
+    lines6k.add '\n'
+  let perfLogPath = writeConfig("perf-6000.jsonl", lines6k)
+  let tLog0 = epochTime()
+  let perfPage = readLogTail(perfLogPath, 6000, 0, 50,
+                             LogFilter(stream: -1, hasRoute: true, route: "never-matches"))
+  let logMs = (epochTime() - tLog0) * 1000.0
+  check "readLogTail O(N) bound on 6,000-line log hits 5,000 budget under 500ms",
+    perfPage.budgetExhausted and perfPage.linesScanned == LogScanBudget and
+    perfPage.moreOlder and not perfPage.reachedBeginning and logMs < 500.0
+
+  let bigBody =
+    "{\"model\":\"kori/deep\",\"reasoning_effort\":\"high\"," &
+    "\"messages\":[{\"role\":\"user\",\"content\":\"" & repeat('a', 8 * 1024 * 1024) &
+    "\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+  let tFacts0 = epochTime()
+  let bigFacts = chatFacts(bigBody)
+  let factsMs = (epochTime() - tFacts0) * 1000.0
+  check "chatFacts zero-DOM bound on 8 MiB JSON body extracts accurately under 250ms",
+    bigFacts.model == "kori/deep" and bigFacts.effort == "high" and
+    bigFacts.stream and bigFacts.hasStreamOptions and factsMs < 250.0
+
 # --------------------------------------------------------------------- report ---
 
 removeDir(scratch)

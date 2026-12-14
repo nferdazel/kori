@@ -1,12 +1,18 @@
 #!/bin/sh
 # A27 — security paths (TR-01 raw target validation, AU-01 internal /v1/* bearer
-# gate, AU-03 single-response guard in handleStatic).
+# gate, AU-02 per-IP bearer rate limit, AU-03 single-response guard in handleStatic,
+# AU-04 logout-all & write-token-only deployment, AU-06 spend/RPM guard circuit
+# breaker + /metrics transport counters, FE-01 CSP & security headers).
 #
 #   a27a  malformed raw request targets (%2f, //host, %00, .., \) answer 400
 #   a27b  normal routes and percent-encoded queries keep working with /v1/* open
 #   a27c  KORI_API_TOKEN_FILE set gates /v1/* before method checks
 #   a27d  KORI_API_TOKEN_FILE pointing at a missing or empty file fails closed
 #   a27e  gated static page denial answers once with no duplicate respond
+#   a27f  security headers & strict CSP on /login.html, /healthz, and /v1/models (FE-01)
+#   a27g  POST /session/logout-all clears all sessions & write-only opens /admin/state (AU-04)
+#   a27h  per-IP bearer rate limiting blocks abusive IP before compare (AU-02)
+#   a27i  guard RPM circuit breaker returns 429 budget_exceeded & /metrics counters (AU-06)
 set -u
 ACC_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$ACC_DIR/lib.sh"
@@ -152,6 +158,117 @@ assert_eq "A27e GET / as HTML without admin credential is 302" \
   "$(gate_gen "$RUN/a27-root.body" / -H 'Accept: text/html')" "302"
 assert_absent "A27e no duplicate respond logged by transport" \
   "$RUN/gateway.log" "Ignoring duplicate respond"
+
+echo
+echo "=== A27f: security headers & strict CSP (FE-01)"
+gw_stop; gw_start
+assert_eq "A27f GET /login.html is 200" \
+  "$(gate_gen "$RUN/a27-login.html" /login.html)" "200"
+csp=$(gate_header "$RUN/a27-login.html.head" content-security-policy)
+printf '%s\n' "$csp" >"$RUN/a27-login.csp"
+assert_present "A27f /login.html CSP carries frame-ancestors 'none'" \
+  "$RUN/a27-login.csp" "frame-ancestors 'none'"
+assert_present "A27f /login.html CSP carries script-src 'self'" \
+  "$RUN/a27-login.csp" "script-src 'self'"
+assert_eq "A27f /login.html X-Frame-Options is DENY" \
+  "$(gate_header "$RUN/a27-login.html.head" x-frame-options)" "DENY"
+assert_eq "A27f /login.html X-Content-Type-Options is nosniff" \
+  "$(gate_header "$RUN/a27-login.html.head" x-content-type-options)" "nosniff"
+assert_eq "A27f /login.html Referrer-Policy is no-referrer" \
+  "$(gate_header "$RUN/a27-login.html.head" referrer-policy)" "no-referrer"
+assert_eq "A27f /login.html Cross-Origin-Opener-Policy is same-origin" \
+  "$(gate_header "$RUN/a27-login.html.head" cross-origin-opener-policy)" "same-origin"
+for path in /healthz /v1/models; do
+  assert_eq "A27f GET $path is 200" \
+    "$(gate_gen "$RUN/a27-sec.body" "$path")" "200"
+  assert_eq "A27f $path X-Frame-Options is DENY" \
+    "$(gate_header "$RUN/a27-sec.body.head" x-frame-options)" "DENY"
+  assert_eq "A27f $path X-Content-Type-Options is nosniff" \
+    "$(gate_header "$RUN/a27-sec.body.head" x-content-type-options)" "nosniff"
+  assert_eq "A27f $path Referrer-Policy is no-referrer" \
+    "$(gate_header "$RUN/a27-sec.body.head" referrer-policy)" "no-referrer"
+  assert_eq "A27f $path Cross-Origin-Opener-Policy is same-origin" \
+    "$(gate_header "$RUN/a27-sec.body.head" cross-origin-opener-policy)" "same-origin"
+done
+
+echo
+echo "=== A27g: logout-all clears all sessions & write-token-only opens /admin/state (AU-04)"
+assert_eq "A27g login cookie A (read) is 204" \
+  "$(gate_login "$RUN/a27-la" "$ADMIN_TOKEN_VALUE")" "204"
+cookie_a=$(gate_cookie_value "$RUN/a27-la.head")
+assert_eq "A27g login cookie B (write) is 204" \
+  "$(gate_login "$RUN/a27-lb" "$ADMIN_WRITE_TOKEN_VALUE")" "204"
+cookie_b=$(gate_cookie_value "$RUN/a27-lb.head")
+assert_eq "A27g cookie A reads /admin/state" \
+  "$(gate_code GET /admin/state --cookie "$ADMIN_COOKIE_NAME=$cookie_a")" "200"
+assert_eq "A27g cookie B reads /admin/state" \
+  "$(gate_code GET /admin/state --cookie "$ADMIN_COOKIE_NAME=$cookie_b")" "200"
+assert_eq "A27g unauthenticated POST /session/logout-all is 401" \
+  "$(gate_code POST /session/logout-all)" "401"
+assert_eq "A27g authenticated POST /session/logout-all is 204" \
+  "$(gate_code POST /session/logout-all --cookie "$ADMIN_COOKIE_NAME=$cookie_a")" "204"
+assert_eq "A27g cookie A is 401 after logout-all" \
+  "$(gate_code GET /admin/state --cookie "$ADMIN_COOKIE_NAME=$cookie_a")" "401"
+assert_eq "A27g cookie B is 401 after logout-all" \
+  "$(gate_code GET /admin/state --cookie "$ADMIN_COOKIE_NAME=$cookie_b")" "401"
+
+gw_stop
+ADMIN_TOKEN_FILE="$RUN/no-read.token" ADMIN_TOKEN_WRITE=0 ADMIN_WRITE_TOKEN_WRITE=1 gw_start
+assert_eq "A27g write-token-only /admin/state without credential is 401 (not 404)" \
+  "$(open_code /admin/state)" "401"
+assert_eq "A27g write-token-only /admin/state with write bearer is 200" \
+  "$(gate_code GET /admin/state -H "$(admin_write_header)")" "200"
+
+echo
+echo "=== A27h: per-IP bearer rate limiting blocks abusive IP before compare (AU-02)"
+BAD_BEARER="acc-WRONG-bearer-SENTINEL-do-not-log"
+i=0
+while [ $i -lt 5 ]; do
+  i=$((i + 1))
+  assert_eq "A27h bad bearer attempt $i from attacker IP is 401" \
+    "$(gate_code GET /admin/state -H "CF-Connecting-IP: 203.0.113.55" -H "Authorization: Bearer $BAD_BEARER")" "401"
+done
+assert_eq "A27h 6th attempt from blocked IP with valid bearer is 429" \
+  "$(gate_gen "$RUN/a27-brl.body" /admin/state -H "CF-Connecting-IP: 203.0.113.55" -H "$(admin_write_header)")" "429"
+assert_eq "A27h 429 carries Retry-After: 60" \
+  "$(gate_header "$RUN/a27-brl.body.head" retry-after)" "60"
+assert_eq "A27h clean IP still accesses /admin/state with 200" \
+  "$(gate_code GET /admin/state -H "CF-Connecting-IP: 198.51.100.55" -H "$(admin_write_header)")" "200"
+assert_absent "A27h audit log never records rejected bearer value" \
+  "$RUN/gateway.log" "$BAD_BEARER"
+
+echo
+echo "=== A27i: guard RPM circuit breaker & /metrics budget + transport counters (AU-06)"
+gw_stop; stub_kill leg-a 18091
+stub leg-a 18091 ok
+write_config "leg-a|http://127.0.0.1:18091/v1|key-leg-a|"
+python3 - "$GW_CFG" <<'PY'
+import json, sys
+path = sys.argv[1]
+cfg = json.load(open(path))
+cfg["guard"] = {"max_requests_per_minute": 2}
+json.dump(cfg, open(path, "w"), indent=2)
+PY
+chmod 600 "$GW_CFG"
+: >"$GW_LOG"
+unset ADMIN_TOKEN_FILE ADMIN_TOKEN_WRITE ADMIN_WRITE_TOKEN_WRITE
+gw_start
+req a27-g1 "$RUN/req-basic.json"
+req a27-g2 "$RUN/req-basic.json"
+req a27-g3 "$RUN/req-basic.json"
+assert_eq "A27i 1st request under RPM=2 is 200" "$(http_code a27-g1)" "200"
+assert_eq "A27i 2nd request under RPM=2 is 200" "$(http_code a27-g2)" "200"
+assert_eq "A27i 3rd request trips guard with 429" "$(http_code a27-g3)" "429"
+assert_present "A27i 429 body names budget_exceeded" \
+  "$RUN/a27-g3.body" '"type":"budget_exceeded"'
+assert_eq "A27i 429 carries Retry-After: 60" \
+  "$(gate_header "$RUN/a27-g3.head" retry-after)" "60"
+assert_eq "A27i GET /metrics is 200" \
+  "$(admin_get "$RUN/a27-metrics.txt" /metrics)" "200"
+assert_present "A27i /metrics records kori_budget_exceeded_total 1" \
+  "$RUN/a27-metrics.txt" "kori_budget_exceeded_total 1"
+assert_present "A27i /metrics exposes kori_transport_ metrics" \
+  "$RUN/a27-metrics.txt" "kori_transport_"
 
 kill_stubs
 finish
