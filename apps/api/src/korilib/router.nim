@@ -2,6 +2,8 @@
 # failure classification, effort/alias helpers, and latency ring statistics.
 
 import std/[algorithm, net, options, strutils, tables, times]
+when defined(ssl):
+  import std/openssl
 
 import ../generated/static_files
 import ./types
@@ -125,7 +127,10 @@ proc metricsText*(gateway: Gateway): string =
   text.add "kori_request_duration_ms_count " & $gateway.metrics.latencyCount & "\n"
   text.add "# HELP kori_cost_usd_total Cost of priced requests in this window, USD.\n"
   text.add "# TYPE kori_cost_usd_total counter\n"
-  text.add "kori_cost_usd_total " & formatFloat(gateway.costUsdTotal, ffDecimal, 6) & "\n"
+  text.add "kori_cost_usd_total " & jsonUsd6(gateway.costUsdTotal) & "\n"
+  text.add "# HELP kori_budget_exceeded_total Requests rejected by the spend or RPM guard.\n"
+  text.add "# TYPE kori_budget_exceeded_total counter\n"
+  text.add "kori_budget_exceeded_total " & $gateway.metrics.budgetExceededTotal & "\n"
   text.add "# HELP kori_reloads_total Config reloads applied from SIGHUP.\n"
   text.add "# TYPE kori_reloads_total counter\n"
   text.add "kori_reloads_total " & $gateway.reloads & "\n"
@@ -139,6 +144,12 @@ proc metricsText*(gateway: Gateway): string =
   text.add "# TYPE kori_info gauge\n"
   text.add "kori_info{version=\"" & promEscape(KoriVersion) & "\",revision=\"" &
           promEscape(KoriRevision) & "\"} 1\n"
+  if gateway.transportMetrics != nil:
+    let extra = gateway.transportMetrics()
+    if extra.len > 0:
+      text.add extra
+      if not extra.endsWith("\n"):
+        text.add "\n"
   text
 
 # --------------------------------------------------------------------- time ---
@@ -154,9 +165,30 @@ proc stampAt*(epochSeconds: float): string =
 
 proc newUpstreamSslContext*(): SslContext =
   ## One context for the process. `CVerifyPeer` with the built-in certificate
-  ## list is the same configuration httpclient uses, so a leg that verifies
-  ## today keeps verifying.
-  newContext(verifyMode = CVerifyPeer)
+  ## list, minimum TLS 1.2 enforced fail-closed, and client session caching enabled.
+  result = newContext(verifyMode = CVerifyPeer)
+  when defined(ssl):
+    const
+      SslCtrlSetMinProtoVersion = 123.cint
+      Tls12Version = 0x0303.clong
+      SslSessCacheClient = 0x0001.clong
+      LibreSslVersionNum = 0x20000000'u
+      # Real OpenSSL/LibreSSL option bits (std/openssl wrongly labels 0x08000000 = NO_TLSv1_2 as NO_TLSv1_1).
+      NoSslV2 = 0x01000000.clong
+      NoSslV3 = 0x02000000.clong
+      NoTlsV1 = 0x04000000.clong
+      NoTlsV1_1 = 0x10000000.clong
+      NoLegacyTls = NoSslV2 or NoSslV3 or NoTlsV1 or NoTlsV1_1
+      RequiredNoLegacy = NoSslV3 or NoTlsV1 or NoTlsV1_1
+    if SSL_CTX_ctrl(result.context, SslCtrlSetMinProtoVersion, Tls12Version, nil) == 0:
+      if getOpenSSLVersion().uint == LibreSslVersionNum:
+        let opts = SSL_CTX_ctrl(result.context, SSL_CTRL_OPTIONS, NoLegacyTls, nil)
+        if (opts and RequiredNoLegacy) != RequiredNoLegacy:
+          raise newException(SslError, "failed to disable legacy TLS versions")
+      else:
+        raise newException(SslError, "failed to enforce minimum TLS 1.2")
+    discard SSL_CTX_ctrl(result.context, SSL_CTRL_SET_SESS_CACHE_MODE,
+                         SslSessCacheClient, nil)
 
 # ------------------------------------------------------------------- router ---
 
@@ -168,6 +200,7 @@ proc newGateway*(cfg: Config, log: RequestLog,
                    legs: newSeq[LegRuntime](cfg.legs.len),
                    systemone: newSeq[SystemoneRuntime](cfg.systemone.len),
                    oauth: newSeq[OauthState](cfg.legs.len),
+                   idleConns: initTable[string, seq[PooledConn]](),
                    metrics: Metrics(latency: newSeq[int](LatencyBucketsMs.len + 1),
                                     requestsByRoute: initTable[string, int](),
                                     failoversByReason: initTable[string, int](),
@@ -420,6 +453,18 @@ proc recordEvent*(gateway: Gateway, fromRoute, toRoute, reason: string) =
 
 # ------------------------------------------------------- systemone router ---
 
+proc systemoneLegAvailable*(gateway: Gateway, index: int, now: float): bool =
+  ## Mirrors `legAvailable`: skipped when disabled, cooling, or already running a
+  ## half-open probe after cooldown expiry.
+  if not gateway.cfg.systemone[index].enabled:
+    return false
+  let runtime = gateway.systemone[index]
+  if runtime.coolingUntil <= 0:
+    return true
+  if runtime.coolingUntil > now:
+    return false
+  not runtime.probeInFlight
+
 proc systemoneOrder*(gateway: Gateway, now: float): seq[int] =
   ## DEC-19 as amended by DEC-28. With `systemone_balance: false` (the default)
   ## this is config order and nothing else: a fallback chain, not a load balancer.
@@ -428,12 +473,9 @@ proc systemoneOrder*(gateway: Gateway, now: float): seq[int] =
   ## walk stays config order. A cooling leg is skipped without a dial exactly as a
   ## chat leg is.
   var pool: seq[int]
-  for index, leg in gateway.cfg.systemone:
-    if not leg.enabled:
-      continue
-    if gateway.systemone[index].coolingUntil > now:
-      continue
-    pool.add index
+  for index in 0 ..< gateway.cfg.systemone.len:
+    if gateway.systemoneLegAvailable(index, now):
+      pool.add index
   if pool.len == 0:
     return @[]
   if not gateway.cfg.systemoneBalance:
@@ -451,12 +493,14 @@ proc startSystemoneCooldown*(gateway: Gateway, index: int, reason: string,
   ## log is readable without knowing which door a line came from.
   applyCooldown(gateway.systemone[index], gateway.cfg.systemone[index].name,
                 gateway.metrics, reason, headerWindowMs, singleLeg, retryAfterS)
+  gateway.systemone[index].probeInFlight = false
 
 proc markSystemoneServed*(gateway: Gateway, index: int) =
   let now = epochTime()
   var runtime = addr gateway.systemone[index]
   runtime.attempted = true
   runtime.coolingUntil = 0
+  runtime.probeInFlight = false
   runtime.headerTimeouts = 0
   runtime.lastSuccessAt = stampAt(now)
 

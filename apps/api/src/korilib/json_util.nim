@@ -1,6 +1,6 @@
 # JSON string utilities, textual JSON patching, request inspection, and usage parsing.
 
-import std/[algorithm, json, options, strutils]
+import std/[algorithm, json, math, options, strutils, unicode]
 
 import ./types
 
@@ -28,12 +28,22 @@ proc jsonUsd6*(value: float): string =
   ## Six decimals of a dollar is a tenth of a cent: below that a log line is
   ## noise, not money. Fixed form so two lines for the same request differ only
   ## when the numbers do.
+  if classify(value) in {fcNan, fcInf, fcNegInf}:
+    return "0.000000"
   formatFloat(value, ffDecimal, 6)
 
 proc jsonFloat6*(value: float): JsonNode =
   ## The same six-decimal number as `jsonUsd6`, as a JSON number rather than a
-  ## string, so a dashboard can sum it without parsing text.
-  parseJson(formatFloat(value, ffDecimal, 6))
+  ## string, so a dashboard can sum it without parsing text. Non-finite inputs
+  ## return 0.0 without touching `parseJson`.
+  if classify(value) in {fcNan, fcInf, fcNegInf}:
+    return newJFloat(0.0)
+  let rounded =
+    if abs(value) >= 1e15: value
+    else: round(value * 1_000_000.0) / 1_000_000.0
+  if classify(rounded) in {fcNan, fcInf, fcNegInf} or rounded == 0.0:
+    return newJFloat(0.0)
+  newJFloat(rounded)
 
 proc cutUtf8*(value: string, limit: int): string =
   ## A byte cut can land inside a multi-byte rune, and jsonEscape passes every
@@ -275,70 +285,404 @@ proc patchOverridesText*(raw, valueText: string): string =
 
 # ------------------------------------------------------------- request body ---
 
+const
+  MaxJsonDepth* = 256
+  MaxSseCarryBytes* = 131_072
+
+type
+  SkipExpect = enum
+    seVal, seValOrEnd, seKey, seKeyOrEnd, seColon, seCommaOrEnd
+
+proc hexVal(ch: char): int {.inline.} =
+  if ch in {'0'..'9'}: ord(ch) - ord('0')
+  elif ch in {'a'..'f'}: ord(ch) - ord('a') + 10
+  elif ch in {'A'..'F'}: ord(ch) - ord('A') + 10
+  else: -1
+
+proc parseHex4(raw: string, pos: int): int {.inline.} =
+  if pos + 4 > raw.len:
+    return -1
+  var acc = 0
+  for k in 0 ..< 4:
+    let v = hexVal(raw[pos + k])
+    if v < 0:
+      return -1
+    acc = (acc shl 4) or v
+  acc
+
+proc scanJsonString(raw: string, quoteAt: int): int =
+  ## Strict RFC 8259 string scanner: returns index of closing quote or -1.
+  var i = quoteAt + 1
+  while i < raw.len:
+    let ch = raw[i]
+    if ch == '"':
+      return i
+    if ch == '\\':
+      inc i
+      if i >= raw.len:
+        return -1
+      case raw[i]
+      of '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+        inc i
+      of 'u':
+        if parseHex4(raw, i + 1) < 0:
+          return -1
+        i += 5
+      else:
+        return -1
+    elif ord(ch) < 0x20:
+      return -1
+    else:
+      inc i
+  -1
+
+proc hasBackslash(raw: string, lo, hi: int): bool {.inline.} =
+  for i in lo ..< hi:
+    if raw[i] == '\\':
+      return true
+  false
+
+proc decodeJsonString(raw: string, startQuote, endQuote: int): string =
+  ## Unescapes a string already validated by `scanJsonString`.
+  let lo = startQuote + 1
+  if not hasBackslash(raw, lo, endQuote):
+    return raw[lo ..< endQuote]
+  result = newStringOfCap(endQuote - lo)
+  var i = lo
+  while i < endQuote:
+    let ch = raw[i]
+    if ch != '\\':
+      result.add ch
+      inc i
+      continue
+    inc i
+    if i >= endQuote:
+      break
+    case raw[i]
+    of '"': result.add '"'; inc i
+    of '\\': result.add '\\'; inc i
+    of '/': result.add '/'; inc i
+    of 'b': result.add '\b'; inc i
+    of 'f': result.add '\f'; inc i
+    of 'n': result.add '\n'; inc i
+    of 'r': result.add '\r'; inc i
+    of 't': result.add '\t'; inc i
+    of 'u':
+      var cp = parseHex4(raw, i + 1)
+      i += 5
+      if cp >= 0xD800 and cp <= 0xDBFF and i + 6 <= endQuote and
+         raw[i] == '\\' and raw[i + 1] == 'u':
+        let low = parseHex4(raw, i + 2)
+        if low >= 0xDC00 and low <= 0xDFFF:
+          cp = 0x10000 + ((cp - 0xD800) shl 10) + (low - 0xDC00)
+          i += 6
+      if cp >= 0:
+        result.add toUTF8(Rune(cp))
+    else:
+      inc i
+
+proc skipJsonNumber(raw: string, start: int): int =
+  var i = start
+  if i < raw.len and raw[i] == '-':
+    inc i
+  if i >= raw.len:
+    return -1
+  if raw[i] == '0':
+    inc i
+  elif raw[i] in {'1'..'9'}:
+    inc i
+    while i < raw.len and raw[i] in {'0'..'9'}:
+      inc i
+  else:
+    return -1
+  if i < raw.len and raw[i] == '.':
+    inc i
+    if i >= raw.len or raw[i] notin {'0'..'9'}:
+      return -1
+    while i < raw.len and raw[i] in {'0'..'9'}:
+      inc i
+  if i < raw.len and raw[i] in {'e', 'E'}:
+    inc i
+    if i < raw.len and raw[i] in {'+', '-'}:
+      inc i
+    if i >= raw.len or raw[i] notin {'0'..'9'}:
+      return -1
+    while i < raw.len and raw[i] in {'0'..'9'}:
+      inc i
+  i
+
+proc skipJsonValue(raw: string, start: int, baseDepth: int): int =
+  ## Iterative zero-DOM JSON value skipper enforcing `MaxJsonDepth`.
+  if start >= raw.len:
+    return -1
+  case raw[start]
+  of '"':
+    let stop = scanJsonString(raw, start)
+    return if stop < 0: -1 else: stop + 1
+  of 't':
+    return if start + 4 <= raw.len and raw[start ..< start + 4] == "true":
+      start + 4 else: -1
+  of 'f':
+    return if start + 5 <= raw.len and raw[start ..< start + 5] == "false":
+      start + 5 else: -1
+  of 'n':
+    return if start + 4 <= raw.len and raw[start ..< start + 4] == "null":
+      start + 4 else: -1
+  of '-', '0'..'9':
+    return skipJsonNumber(raw, start)
+  of '{', '[':
+    if baseDepth + 1 > MaxJsonDepth:
+      return -1
+    var stack: array[MaxJsonDepth, char]
+    stack[0] = raw[start]
+    var top = 1
+    var expect = if raw[start] == '{': seKeyOrEnd else: seValOrEnd
+    var i = start + 1
+    while top > 0:
+      i = skipJsonWs(raw, i)
+      if i >= raw.len:
+        return -1
+      let ch = raw[i]
+      case expect
+      of seKeyOrEnd:
+        if ch == '}':
+          dec top
+          inc i
+          expect = seCommaOrEnd
+        elif ch == '"':
+          let stop = scanJsonString(raw, i)
+          if stop < 0: return -1
+          i = stop + 1
+          expect = seColon
+        else:
+          return -1
+      of seKey:
+        if ch != '"': return -1
+        let stop = scanJsonString(raw, i)
+        if stop < 0: return -1
+        i = stop + 1
+        expect = seColon
+      of seColon:
+        if ch != ':': return -1
+        inc i
+        expect = seVal
+      of seValOrEnd:
+        if ch == ']':
+          dec top
+          inc i
+          expect = seCommaOrEnd
+        else:
+          expect = seVal
+          continue
+      of seVal:
+        case ch
+        of '{', '[':
+          if baseDepth + top + 1 > MaxJsonDepth:
+            return -1
+          stack[top] = ch
+          inc top
+          inc i
+          expect = if ch == '{': seKeyOrEnd else: seValOrEnd
+        of '"':
+          let stop = scanJsonString(raw, i)
+          if stop < 0: return -1
+          i = stop + 1
+          expect = seCommaOrEnd
+        of 't':
+          if i + 4 > raw.len or raw[i ..< i + 4] != "true": return -1
+          i += 4
+          expect = seCommaOrEnd
+        of 'f':
+          if i + 5 > raw.len or raw[i ..< i + 5] != "false": return -1
+          i += 5
+          expect = seCommaOrEnd
+        of 'n':
+          if i + 4 > raw.len or raw[i ..< i + 4] != "null": return -1
+          i += 4
+          expect = seCommaOrEnd
+        of '-', '0'..'9':
+          let stop = skipJsonNumber(raw, i)
+          if stop < 0: return -1
+          i = stop
+          expect = seCommaOrEnd
+        else:
+          return -1
+      of seCommaOrEnd:
+        if ch == ',':
+          inc i
+          expect = if stack[top - 1] == '{': seKey else: seVal
+        elif (ch == '}' and stack[top - 1] == '{') or
+             (ch == ']' and stack[top - 1] == '['):
+          dec top
+          inc i
+          expect = seCommaOrEnd
+        else:
+          return -1
+    return i
+  else:
+    return -1
+
 proc chatFacts*(body: string): ChatFacts =
-  ## A body that does not parse, or whose root is not an object, reads as "the
-  ## caller named nothing": same answer the three per-field parses gave.
-  try:
-    let node = parseJson(body)
-    if node.kind == JObject:
-      let model = node{"model"}
-      if model != nil and model.kind == JString:
-        result.model = model.getStr()
-      let effort = node{"reasoning_effort"}
-      if effort != nil and effort.kind == JString:
-        result.effort = effort.getStr()
-      let stream = node{"stream"}
-      if stream != nil and stream.kind == JBool:
-        result.stream = stream.getBool()
-  except CatchableError:
-    discard
+  ## Single-pass zero-DOM depth-1 scanner. A body that does not parse, exceeds
+  ## `MaxJsonDepth`, or whose root is not an object reads as empty `ChatFacts()`.
+  var i = skipJsonWs(body, 0)
+  if i >= body.len or body[i] != '{':
+    return ChatFacts()
+  i = skipJsonWs(body, i + 1)
+  if i >= body.len:
+    return ChatFacts()
+  if body[i] == '}':
+    i = skipJsonWs(body, i + 1)
+    return if i == body.len: result else: ChatFacts()
+  while true:
+    if i >= body.len or body[i] != '"':
+      return ChatFacts()
+    let keyEnd = scanJsonString(body, i)
+    if keyEnd < 0:
+      return ChatFacts()
+    # Longest tracked key is "reasoning_effort" (16 chars, <= 96 escaped bytes).
+    let rawKeyLen = keyEnd - (i + 1)
+    let key =
+      if rawKeyLen <= 96: decodeJsonString(body, i, keyEnd)
+      else: ""
+    i = skipJsonWs(body, keyEnd + 1)
+    if i >= body.len or body[i] != ':':
+      return ChatFacts()
+    i = skipJsonWs(body, i + 1)
+    if i >= body.len:
+      return ChatFacts()
+    case key
+    of "model":
+      if body[i] == '"':
+        let vEnd = scanJsonString(body, i)
+        if vEnd < 0: return ChatFacts()
+        result.model = decodeJsonString(body, i, vEnd)
+        i = vEnd + 1
+      else:
+        result.model = ""
+        i = skipJsonValue(body, i, 1)
+        if i < 0: return ChatFacts()
+    of "reasoning_effort":
+      if body[i] == '"':
+        let vEnd = scanJsonString(body, i)
+        if vEnd < 0: return ChatFacts()
+        result.effort = decodeJsonString(body, i, vEnd)
+        i = vEnd + 1
+      else:
+        result.effort = ""
+        i = skipJsonValue(body, i, 1)
+        if i < 0: return ChatFacts()
+    of "stream":
+      if i + 4 <= body.len and body[i ..< i + 4] == "true" and
+         (i + 4 == body.len or body[i + 4] in {' ', '\t', '\r', '\n', ',', '}'}):
+        result.stream = true
+        i += 4
+      elif i + 5 <= body.len and body[i ..< i + 5] == "false" and
+           (i + 5 == body.len or body[i + 5] in {' ', '\t', '\r', '\n', ',', '}'}):
+        result.stream = false
+        i += 5
+      else:
+        result.stream = false
+        i = skipJsonValue(body, i, 1)
+        if i < 0: return ChatFacts()
+    of "stream_options":
+      result.hasStreamOptions = true
+      i = skipJsonValue(body, i, 1)
+      if i < 0: return ChatFacts()
+    else:
+      i = skipJsonValue(body, i, 1)
+      if i < 0: return ChatFacts()
+    i = skipJsonWs(body, i)
+    if i >= body.len:
+      return ChatFacts()
+    if body[i] == ',':
+      i = skipJsonWs(body, i + 1)
+      continue
+    elif body[i] == '}':
+      i = skipJsonWs(body, i + 1)
+      return if i == body.len: result else: ChatFacts()
+    else:
+      return ChatFacts()
 
 proc needsIncludeUsage*(body: string): bool =
-  ## R10: the key is added only when the caller sent none and there is an object to
-  ## add it to. Asked first, so a request that already carries it is never copied.
-  not body.contains("\"stream_options\"") and body.find('{') >= 0
+  ## R10: the key is added only when the caller sent no top-level `stream_options`
+  ## and the root is a JSON object.
+  let start = skipJsonWs(body, 0)
+  if start >= body.len or body[start] != '{':
+    return false
+  not chatFacts(body).hasStreamOptions
+
+proc spliceIncludeUsage*(body: string): string =
+  ## Inserts top-level `stream_options.include_usage` without re-scanning when the
+  ## caller has already checked `chatFacts(body).hasStreamOptions`.
+  let brace = skipJsonWs(body, 0)
+  if brace >= body.len or body[brace] != '{':
+    return body
+  let after = skipJsonWs(body, brace + 1)
+  const addition = "\"stream_options\":{\"include_usage\":true}"
+  let needsComma = not (after < body.len and body[after] == '}')
+  let outLen = brace + 1 + addition.len + (if needsComma: 1 else: 0) +
+               (body.len - after)
+  result = newStringOfCap(outLen)
+  result.add body[0 .. brace]
+  result.add addition
+  if needsComma:
+    result.add ','
+  if after < body.len:
+    let tailLen = body.len - after
+    let oldLen = result.len
+    result.setLen(oldLen + tailLen)
+    copyMem(addr result[oldLen], unsafeAddr body[after], tailLen)
 
 proc injectIncludeUsage*(body: string): string =
   ## R10: kori sets `stream_options.include_usage` when the caller did not. The
   ## edit is textual and touches nothing else, so the rest of the caller's bytes
   ## reach the leg unchanged (A6b compares the parsed request minus that key).
-  if body.contains("\"stream_options\""):
+  if not needsIncludeUsage(body):
     return body
-  let brace = body.find('{')
-  if brace < 0:
-    return body
-  let after = skipJsonWs(body, brace + 1)
-  let addition = "\"stream_options\":{\"include_usage\":true}"
-  if after < body.len and body[after] == '}':
-    body[0 .. brace] & addition & body[after .. ^1]
-  else:
-    body[0 .. brace] & addition & "," & body[after .. ^1]
+  spliceIncludeUsage(body)
 
-proc isKeyNamed(rawKey, name: string): bool =
-  ## A top-level key as it appears in the caller's bytes, matched after unescaping:
-  ## `"model"` and `"mo\u0064el"` are the same key, and a rewrite has to catch both.
-  if rawKey == name:
+proc isKeyNamed(body: string, startQuote, endQuote: int, name: string): bool =
+  ## Matches a top-level JSON key against `name`, handling `\uXXXX` escapes without
+  ## allocating a DOM tree.
+  let lo = startQuote + 1
+  let rawLen = endQuote - lo
+  if not hasBackslash(body, lo, endQuote):
+    if rawLen != name.len:
+      return false
+    for k in 0 ..< rawLen:
+      if body[lo + k] != name[k]:
+        return false
     return true
-  if rawKey.contains('\\'):
-    try:
-      let parsed = parseJson("\"" & rawKey & "\"")
-      if parsed.kind == JString and parsed.getStr() == name:
-        return true
-    except CatchableError:
-      discard
-  false
+  if rawLen > name.len * 6:
+    return false
+  decodeJsonString(body, startQuote, endQuote) == name
 
-proc rewriteTopLevelString*(body, key, value: string): string =
-  ## The top-level string `key` becomes `value`, at the top level and nowhere
-  ## else. Textual on purpose: every other byte the caller sent still reaches the
-  ## leg, the same promise `injectIncludeUsage` keeps. A body with no such key, or
-  ## with a non-string value there, is returned untouched, never refused.
-  if key.len == 0 or body.len == 0:
+proc appendSpan(dst: var string, src: string, lo, hi: int) {.inline.} =
+  if hi <= lo:
+    return
+  let spanLen = hi - lo
+  let oldLen = dst.len
+  dst.setLen(oldLen + spanLen)
+  copyMem(addr dst[oldLen], unsafeAddr src[lo], spanLen)
+
+proc rewriteTopLevelStrings*(body: string,
+                             updates: openArray[(string, string)]): string =
+  ## Rewrites one or more top-level string keys in a single scan and a single
+  ## output allocation, leaving every other byte untouched.
+  if body.len == 0 or updates.len == 0:
+    return body
+  var hasActive = false
+  for (k, _) in updates:
+    if k.len > 0:
+      hasActive = true
+      break
+  if not hasActive:
     return body
 
   var stack: seq[char] = @[]
   var expectingKey = false
-  var replacements: seq[tuple[valStart, valStop: int]] = @[]
+  var replacements: seq[tuple[valStart, valStop, updateIdx: int]] = @[]
 
   var i = 0
   while i < body.len:
@@ -374,17 +718,21 @@ proc rewriteTopLevelString*(body, key, value: string): string =
       i = strStop + 1
 
       if isTopKey:
-        let rawKey = body[strStart + 1 ..< strStop]
         expectingKey = false
         var cursor = skipJsonWs(body, i)
         if cursor < body.len and body[cursor] == ':':
           cursor = skipJsonWs(body, cursor + 1)
-          if isKeyNamed(rawKey, key) and cursor < body.len and body[cursor] == '"':
+          var matchedIdx = -1
+          for idx, (key, _) in updates:
+            if key.len > 0 and isKeyNamed(body, strStart, strStop, key):
+              matchedIdx = idx
+              break
+          if matchedIdx >= 0 and cursor < body.len and body[cursor] == '"':
             let vEnd = stringLiteralEnd(body, cursor)
             if vEnd < 0:
               return body
             let vStop = vEnd + 1
-            replacements.add((cursor, vStop))
+            replacements.add((cursor, vStop, matchedIdx))
             i = vStop
           else:
             i = cursor
@@ -394,16 +742,30 @@ proc rewriteTopLevelString*(body, key, value: string): string =
   if replacements.len == 0:
     return body
 
-  let replacement = $(%value)
-  var res = ""
+  var escaped = newSeq[string](updates.len)
+  for idx, (_, val) in updates:
+    escaped[idx] = jsonEscape(val)
+
+  var outLen = body.len
+  for r in replacements:
+    outLen += escaped[r.updateIdx].len - (r.valStop - r.valStart)
+
+  result = newStringOfCap(max(outLen, 0))
   var lastIdx = 0
   for r in replacements:
-    res.add body[lastIdx ..< r.valStart]
-    res.add replacement
+    result.appendSpan(body, lastIdx, r.valStart)
+    result.add escaped[r.updateIdx]
     lastIdx = r.valStop
-  if lastIdx < body.len:
-    res.add body[lastIdx .. ^1]
-  res
+  result.appendSpan(body, lastIdx, body.len)
+
+proc rewriteTopLevelString*(body, key, value: string): string =
+  ## The top-level string `key` becomes `value`, at the top level and nowhere
+  ## else. Textual on purpose: every other byte the caller sent still reaches the
+  ## leg, the same promise `injectIncludeUsage` keeps. A body with no such key, or
+  ## with a non-string value there, is returned untouched, never refused.
+  if key.len == 0 or body.len == 0:
+    return body
+  rewriteTopLevelStrings(body, [(key, value)])
 
 proc rewriteModel*(body, model: string): string =
   ## DEC-10: the leg's own model id replaces the caller's. One key, one rewrite,
@@ -447,19 +809,77 @@ proc usageTokens*(body: string): (Option[int], Option[int]) =
   ## and never an estimate (R11).
   extractUsagePair(body, "prompt_tokens", "completion_tokens")
 
+proc scanSseLine*(line: string, tokensIn, tokensOut: var Option[int],
+                  sawDone: var bool) =
+  ## Inspects one complete SSE line for `[DONE]` and final `usage` counts,
+  ## skipping `parseJson` on delta chunks that carry no `"usage"` key.
+  if not line.startsWith("data:"):
+    return
+  let payload = line[5 .. ^1].strip()
+  if payload.len == 0:
+    return
+  if payload == "[DONE]":
+    sawDone = true
+    return
+  if not payload.contains("\"usage\""):
+    return
+  let (ins, outs) = usageTokens(payload)
+  if ins.isSome:
+    tokensIn = ins
+  if outs.isSome:
+    tokensOut = outs
+
 proc scanStreamUsage*(slice: string, tokensIn, tokensOut: var Option[int]) =
   ## The final usage chunk is the only place a stream reports tokens (R10).
+  var ignoredDone = false
   for line in slice.splitLines():
-    if not line.startsWith("data: "):
-      continue
-    let payload = line[6 .. ^1].strip()
-    if payload.len == 0 or payload == "[DONE]":
-      continue
-    let (ins, outs) = usageTokens(payload)
-    if ins.isSome:
-      tokensIn = ins
-    if outs.isSome:
-      tokensOut = outs
+    scanSseLine(line, tokensIn, tokensOut, ignoredDone)
+
+proc feedSseUsage*(carry: var string, dropLine: var bool, chunk: string,
+                   tokensIn, tokensOut: var Option[int], sawDone: var bool) =
+  ## Line-buffers SSE chunks across TCP boundaries so usage JSON or `[DONE]`
+  ## split across reads is still parsed, with carry bounded at 128 KiB.
+  var start = 0
+  while start < chunk.len:
+    let nl = chunk.find('\n', start)
+    if nl < 0:
+      if not dropLine:
+        let tailLen = chunk.len - start
+        if carry.len + tailLen > MaxSseCarryBytes:
+          carry.setLen(0)
+          dropLine = true
+        else:
+          carry.appendSpan(chunk, start, chunk.len)
+      return
+    let segEnd = if nl > start and chunk[nl - 1] == '\r': nl - 1 else: nl
+    if dropLine:
+      dropLine = false
+    elif carry.len > 0:
+      let segLen = segEnd - start
+      if carry.len + segLen <= MaxSseCarryBytes:
+        var line = move carry
+        carry = ""
+        line.appendSpan(chunk, start, segEnd)
+        if line.endsWith("\r"):
+          line.setLen(line.len - 1)
+        scanSseLine(line, tokensIn, tokensOut, sawDone)
+      else:
+        carry.setLen(0)
+    elif segEnd > start:
+      scanSseLine(chunk[start ..< segEnd], tokensIn, tokensOut, sawDone)
+    start = nl + 1
+
+proc flushSseUsage*(carry: var string, dropLine: var bool,
+                    tokensIn, tokensOut: var Option[int], sawDone: var bool) =
+  if not dropLine and carry.len > 0:
+    var line = move carry
+    carry = ""
+    if line.endsWith("\r"):
+      line.setLen(line.len - 1)
+    scanSseLine(line, tokensIn, tokensOut, sawDone)
+  else:
+    carry.setLen(0)
+    dropLine = false
 
 proc systemoneUsage*(body: string): (Option[int], Option[int]) =
   ## DEC-19. System One reports `usage.input_tokens` and `usage.output_tokens`,
