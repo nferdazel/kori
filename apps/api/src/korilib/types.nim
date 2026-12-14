@@ -1,6 +1,6 @@
 # Core constants, data types, and request helpers shared across kori modules.
 
-import std/[asyncdispatch, asyncnet, hashes, json, net, options, tables]
+import std/[asyncdispatch, asyncnet, json, net, options, tables]
 
 import qummy
 
@@ -172,14 +172,13 @@ const
   ## A write session is short on purpose: it can switch a provider off, and the
   ## read cookie already lives for thirty days.
   AdminWriteSessionTtlS* = 43_200.0
-  AdminCookieName* = "kori_admin"
+  AdminCookieName* = "__Host-kori_admin"
   ## 32 random bytes, base64url, unpadded: 43 characters of URL-safe alphabet, so
   ## the value needs no quoting in a cookie and carries no `=`.
   AdminSessionBytes* = 32
-  ## Thirty days, the owner's call: one paste of the token covers a working month.
-  ## The cost is that a stolen cookie, not just a copied token, stays useful that
-  ## long, so a suspected leak means rotating the token and restarting kori-api.
-  AdminSessionTtlS* = 2_592_000.0
+  ## Seven days: long enough to avoid daily re-login while bounding stolen cookie
+  ## lifetime, and token rotation revokes every existing session immediately.
+  AdminSessionTtlS* = 604_800.0
   ## A restart invalidates every session, and the cap is what stops a caller that
   ## keeps logging in from growing the table without bound.
   MaxAdminSessions* = 256
@@ -454,12 +453,11 @@ type
     asWrite = "write"
 
   AdminSession* = object
-    ## DEC-27. The scope and the token that minted the session live beside the
-    ## expiry. A write token rotated on disk therefore invalidates its own
-    ## sessions on the next request, and a read session can never be upgraded.
+    ## DEC-27 / AU-04: scope and SHA-256 hex digest of the token that minted the
+    ## session. Rotating either token file revokes its sessions on the next request.
     expiresAt*: float
     scope*: AdminScope
-    tokenHash*: Hash
+    tokenHash*: string
 
   Metrics* = object
     ## Counters /metrics prints. Everything here is already decided elsewhere in
@@ -516,6 +514,7 @@ type
     transportMetrics*: proc(): string
     recentLogs*: seq[JsonNode]
     guardSamples*: seq[GuardSample]
+    logSeeded*: bool
     failoverAvailability*: int
     failoverCapacity*: int
     tokensInTotal*: int

@@ -176,19 +176,7 @@ proc appendLine*(log: var RequestLog, line: string): bool =
   log.bytes += int64(written)
   true
 
-proc recordRequestLog*(gateway: Gateway, line: string) =
-  ## Both request paths reach the file through here, so the answer to "did this
-  ## line land" is tallied in one place. A lost line is the whole risk of this
-  ## design: the gateway keeps serving, so only a counter can make it visible.
-  if not gateway.log.appendLine(line):
-    inc gateway.metrics.logWriteFailures
-    return
-  # After a rotation the live file starts at zero, so the total the page reports
-  # is the one for the file it is actually reading.
-  if gateway.log.justRotated:
-    gateway.logLines = 1
-  else:
-    inc gateway.logLines
+# (recordRequestLog moved below readLogTail so it can seed recentLogs & guardSamples)
 
 # ---------------------------------------------------------------- log tail ---
 
@@ -279,11 +267,25 @@ proc rowMatches*(node: JsonNode, filter: LogFilter): bool =
       return false
   true
 
+proc assembleCarry(prefix: string, parts: var seq[string]): string =
+  if parts.len == 0:
+    return prefix
+  var totalLen = prefix.len
+  for p in parts:
+    totalLen += p.len
+  result = newStringOfCap(totalLen)
+  result.add prefix
+  for k in countdown(parts.len - 1, 0):
+    result.add parts[k]
+  parts.setLen(0)
+
 proc readLogTail*(path: string, totalLines: int, offset, limit: int,
-                  filter: LogFilter): TailPage =
-  ## Scans backward from EOF, one block at a time, and stops once the page plus
-  ## one proving line is in hand, the 5,000-line budget is spent, or the start of
-  ## the file is reached. The whole file is never loaded.
+                  filter: LogFilter,
+                  maxBytes: int64 = MaxLogScanBytes): TailPage =
+  ## Single linear backward pass from EOF with a bounded carry fragment, hard
+  ## byte scan ceiling (`maxBytes`), and cheap substring pre-filter before JSON
+  ## parsing. Stops once the page plus one proving line is in hand, the line or
+  ## byte budget is spent, or the start of the file is reached.
   result.exists = fileExists(path)
   result.lines = totalLines
   result.offset = offset
@@ -298,21 +300,61 @@ proc readLogTail*(path: string, totalLines: int, offset, limit: int,
   defer: file.close()
   let size = getFileSize(file)
   result.bytes = size
-  # A page never needs more lines than the scan budget can hold, and clamping
-  # keeps a huge `offset` from overflowing the target below.
+  if size == 0:
+    return
   var wanted = offset + limit + 1
   if wanted < 0 or wanted > LogScanBudget + 1:
     wanted = LogScanBudget + 1
+  let routeNeedle =
+    if filter.hasRoute and filter.route.len > 0: jsonEscape(filter.route) else: ""
+  let aliasNeedle =
+    if filter.hasAlias and filter.alias.len > 0: jsonEscape(filter.alias) else: ""
+  let reasonNeedle =
+    if filter.hasReason and filter.reason.len > 0: jsonEscape(filter.reason) else: ""
   var pos = size
-  var buf = ""
-  var processed = 0
+  var bytesScanned: int64 = 0
+  var carryParts: seq[string]
+  var firstChunk = true
   var scanned = 0
   var matched = 0
   var done = false
   result.reachedBeginning = false
+
+  template processLine(rawLine: string) =
+    let line = rawLine
+    inc scanned
+    var skip = line.len == 0
+    if not skip and routeNeedle.len > 0 and not line.contains(routeNeedle):
+      skip = true
+    if not skip and aliasNeedle.len > 0 and not line.contains(aliasNeedle):
+      skip = true
+    if not skip and reasonNeedle.len > 0 and not line.contains(reasonNeedle):
+      skip = true
+    if not skip:
+      var node: JsonNode
+      var parsed = true
+      try:
+        node = parseJson(line)
+      except CatchableError:
+        parsed = false
+      if parsed and node.kind == JObject and rowMatches(node, filter):
+        inc matched
+        if matched > offset and matched <= offset + limit:
+          result.rows.add(buildLogRow(node))
+    if matched >= wanted:
+      done = true
+    elif scanned >= LogScanBudget:
+      done = true
+      result.budgetExhausted = true
+
   while not done and pos > 0:
-    let count = int(min(int64(LogTailBlock), pos))
-    let newPos = pos - count
+    let remainingBytes = maxBytes - bytesScanned
+    if remainingBytes <= 0:
+      done = true
+      result.budgetExhausted = true
+      break
+    let count = int(min(int64(LogTailBlock), min(pos, remainingBytes)))
+    let newPos = pos - int64(count)
     var chunk = newString(count)
     setFilePos(file, newPos)
     let got = readBuffer(file, addr chunk[0], count)
@@ -320,43 +362,32 @@ proc readLogTail*(path: string, totalLines: int, offset, limit: int,
       break
     if got < count:
       chunk.setLen(got)
-    buf = chunk & buf
+    bytesScanned += int64(got)
     pos = newPos
-    var atLineStart = pos == 0
-    if not atLineStart:
-      var previous: char
-      setFilePos(file, pos - 1)
-      if readBuffer(file, addr previous, 1) == 1 and previous == '\n':
-        atLineStart = true
-    var parts = buf.split('\n')
-    if buf.len > 0 and buf[^1] == '\n':
-      parts.setLen(parts.len - 1)
-    let firstComplete = if atLineStart: 0 else: 1
-    let complete = parts.len - firstComplete
-    var index = parts.len - processed - 1
-    while index >= firstComplete:
-      let line = parts[index]
-      inc scanned
-      if line.len > 0:
-        var node: JsonNode
-        var parsed = true
-        try:
-          node = parseJson(line)
-        except CatchableError:
-          parsed = false
-        if parsed and node.kind == JObject and rowMatches(node, filter):
-          inc matched
-          if matched > offset and matched <= offset + limit:
-            result.rows.add(buildLogRow(node))
-      if matched >= wanted:
-        done = true
-        break
-      if scanned >= LogScanBudget:
-        done = true
-        result.budgetExhausted = true
-        break
-      dec index
-    processed = complete
+    if firstChunk:
+      firstChunk = false
+      if chunk.len > 0 and chunk[^1] == '\n':
+        chunk.setLen(chunk.len - 1)
+    let lastNl = chunk.rfind('\n')
+    if lastNl < 0:
+      carryParts.add(move chunk)
+      if pos == 0:
+        processLine(assembleCarry("", carryParts))
+    else:
+      processLine(assembleCarry(chunk[lastNl + 1 .. ^1], carryParts))
+      var endIdx = lastNl
+      while not done and endIdx > 0:
+        let prevNl = chunk.rfind('\n', 0, endIdx - 1)
+        if prevNl < 0:
+          break
+        processLine(chunk[prevNl + 1 ..< endIdx])
+        endIdx = prevNl
+      if not done:
+        if pos == 0:
+          processLine(chunk[0 ..< endIdx])
+        elif endIdx > 0:
+          carryParts.add(chunk[0 ..< endIdx])
+
   result.linesScanned = scanned
   # `done` means the scan stopped on its own terms (page full or budget spent),
   # so older lines remain behind the oldest one examined. A scan that ran out of
@@ -367,3 +398,102 @@ proc readLogTail*(path: string, totalLines: int, offset, limit: int,
     let stamp = result.rows[^1]{"ts"}
     if stamp != nil and stamp.kind == JString:
       result.oldestReadAt = stamp.getStr()
+
+# ------------------------------------------------ recent & guard state (AU-05/06) ---
+
+const
+  GuardWindowS* = 86_400.0
+  MaxGuardSamples* = 50_000
+
+proc pruneGuardSamples*(gateway: Gateway, now: float) =
+  if gateway.guardSamples.len == 0:
+    return
+  var firstKeep = 0
+  while firstKeep < gateway.guardSamples.len and
+        now - gateway.guardSamples[firstKeep].at > GuardWindowS:
+    inc firstKeep
+  let capStart = gateway.guardSamples.len - MaxGuardSamples
+  if capStart > firstKeep:
+    firstKeep = capStart
+  if firstKeep > 0:
+    gateway.guardSamples = gateway.guardSamples[firstKeep .. ^1]
+
+proc appendGuardSample*(gateway: Gateway, at: float, costUsd: float) =
+  gateway.guardSamples.add GuardSample(at: at, costUsd: costUsd)
+  pruneGuardSamples(gateway, at)
+
+proc seedGuardSamples*(gateway: Gateway) =
+  if gateway.cfg.logPath.len == 0 or not fileExists(gateway.cfg.logPath):
+    return
+  let now = epochTime()
+  let filter = LogFilter(stream: -1, hasSince: true,
+                         sinceEpoch: now - GuardWindowS)
+  let page = readLogTail(gateway.cfg.logPath, gateway.logLines, 0,
+                         LogScanBudget, filter)
+  for idx in countdown(page.rows.len - 1, 0):
+    let row = page.rows[idx]
+    let tsNode = row{"ts"}
+    if tsNode == nil or tsNode.kind != JString:
+      continue
+    let tsEpoch = parseRfc3339(tsNode.getStr())
+    if tsEpoch.isNone:
+      continue
+    var cost = 0.0
+    let costNode = row{"cost_usd"}
+    if costNode != nil:
+      case costNode.kind
+      of JFloat: cost = costNode.getFloat()
+      of JInt: cost = costNode.getInt().float
+      else: discard
+    gateway.guardSamples.add GuardSample(at: tsEpoch.get, costUsd: cost)
+  pruneGuardSamples(gateway, now)
+
+proc ensureLogSeeded*(gateway: Gateway) =
+  if gateway.logSeeded:
+    return
+  gateway.logSeeded = true
+  if gateway.cfg.logPath.len == 0 or not fileExists(gateway.cfg.logPath):
+    return
+  let recentPage = readLogTail(gateway.cfg.logPath, gateway.logLines, 0,
+                               RecentLimit, LogFilter(stream: -1))
+  gateway.recentLogs = recentPage.rows
+  if gateway.log.fd < 0 and gateway.log.bytes == 0:
+    gateway.log.bytes = recentPage.bytes
+  let g = gateway.cfg.guard
+  if g.maxUsdPerHour > 0 or g.maxUsdPerDay > 0 or g.maxRequestsPerMinute > 0:
+    seedGuardSamples(gateway)
+
+proc recordRequestLog*(gateway: Gateway, line: string) =
+  ## Both request paths reach the file through here, so the answer to "did this
+  ## line land" is tallied in one place, and in-memory recent rows + guard
+  ## samples stay in step without polling disk.
+  ensureLogSeeded(gateway)
+  var parsed: JsonNode = nil
+  try:
+    let n = parseJson(line)
+    if n.kind == JObject:
+      parsed = n
+  except CatchableError:
+    discard
+  if parsed != nil:
+    var cost = 0.0
+    let costNode = parsed{"cost_usd"}
+    if costNode != nil:
+      case costNode.kind
+      of JFloat: cost = costNode.getFloat()
+      of JInt: cost = costNode.getInt().float
+      else: discard
+    appendGuardSample(gateway, epochTime(), cost)
+  if not gateway.log.appendLine(line):
+    inc gateway.metrics.logWriteFailures
+    return
+  # After a rotation the live file starts at zero, so the total the page reports
+  # is the one for the file it is actually reading.
+  if gateway.log.justRotated:
+    gateway.logLines = 1
+  else:
+    inc gateway.logLines
+  if parsed != nil:
+    gateway.recentLogs.insert(buildLogRow(parsed), 0)
+    if gateway.recentLogs.len > RecentLimit:
+      gateway.recentLogs.setLen(RecentLimit)

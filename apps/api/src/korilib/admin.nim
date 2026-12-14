@@ -1,7 +1,7 @@
 # Admin/health/models JSON surfaces, static dashboard serving, auth gates,
 # config override writes, request routing, and SIGHUP config reload.
 
-import std/[asyncdispatch, base64, hashes, json, options, os, posix, strutils,
+import std/[asyncdispatch, base64, json, options, os, posix, strutils,
             sysrand, tables, times, uri]
 # Status codes only: httpcore's HttpHeaders would collide with the transport's.
 from std/httpcore import HttpCode, Http200, Http204, Http302, Http400, Http401,
@@ -25,6 +25,11 @@ const
   GatedPages* = ["/", "/index.html", "/requests.html", "/routes.html", "/config.html"]
 
   MaxOverridesBodyBytes* = 16_384
+  AuthAuditIntervalS* = 10.0
+  HtmlCsp* =
+    "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; " &
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; " &
+    "object-src 'none'; base-uri 'none'; form-action 'self'"
 
 ## DEC-27. Raised by the config write path and by SIGHUP, read by the main loop
 ## when no request is in flight.
@@ -145,15 +150,21 @@ proc stateJson*(gateway: Gateway): string =
     events.add(node)
   root["failover_events"] = events
 
-  # §5.1: `recent[]` is the same nine-key row as /admin/log, capped at the same
-  # limit and read from the tail, so Overview gets its ten rows in one refresh.
-  let recentPage = readLogTail(gateway.cfg.logPath, gateway.logLines, 0,
-                               RecentLimit, LogFilter(stream: -1))
+  # AU-05: `recent[]` is served from the in-memory ring buffer (zero disk I/O
+  # per poll), seeded lazily once from the log file if present.
+  ensureLogSeeded(gateway)
   var recent = newJArray()
-  for row in recentPage.rows:
+  for row in gateway.recentLogs:
     recent.add(row)
   root["recent"] = recent
   root["limit"] = %RecentLimit
+  var logFile = newJObject()
+  logFile["path"] = %gateway.cfg.logPath
+  logFile["exists"] = %(gateway.log.fd >= 0 or
+                        (gateway.cfg.logPath.len > 0 and fileExists(gateway.cfg.logPath)))
+  logFile["bytes"] = %gateway.log.bytes
+  logFile["lines"] = %gateway.logLines
+  root["log_file"] = logFile
 
   $root
 
@@ -247,7 +258,18 @@ proc configJson*(gateway: Gateway): string =
   timeouts["header_ms_non_stream"] = %gateway.cfg.headerNonStreamMs
   timeouts["idle_ms"] = %ChunkIdleMs
   timeouts["total_ms"] = %TotalNonStreamMs
+  timeouts["total_stream_ms"] =
+    %(if gateway.cfg.totalStreamMs > 0: gateway.cfg.totalStreamMs else: TotalStreamMs)
+  timeouts["max_stream_bytes"] =
+    %(if gateway.cfg.maxStreamBytes > 0: gateway.cfg.maxStreamBytes else: MaxStreamBytes)
   root["timeouts"] = timeouts
+
+  if hasGuard(gateway.cfg.guard):
+    var guardNode = newJObject()
+    guardNode["max_usd_per_hour"] = %jsonFloat6(gateway.cfg.guard.maxUsdPerHour)
+    guardNode["max_usd_per_day"] = %jsonFloat6(gateway.cfg.guard.maxUsdPerDay)
+    guardNode["max_requests_per_minute"] = %gateway.cfg.guard.maxRequestsPerMinute
+    root["guard"] = guardNode
 
   var cooldowns = newJObject()
   cooldowns["availability_s"] = %int(AvailabilityCooldownS)
@@ -421,21 +443,38 @@ proc modelsJson*(gateway: Gateway): string =
 
 # ------------------------------------------------------------------ handlers ---
 
+proc addSecurityHeaders*(headers: var HttpHeaders, isHtml = false) =
+  headers["X-Content-Type-Options"] = "nosniff"
+  headers["X-Frame-Options"] = "DENY"
+  headers["Referrer-Policy"] = "no-referrer"
+  headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+  headers["Cross-Origin-Opener-Policy"] = "same-origin"
+  if isHtml:
+    headers["Content-Security-Policy"] = HtmlCsp
+
 proc respondJson(request: Request, status: HttpCode,
                  body: string): Future[void] {.async.} =
-  ## Every JSON answer goes through here, so the two headers a JSON read surface
+  ## Every JSON answer goes through here, so the headers a JSON read surface
   ## needs are set once: `no-store` keeps a proxy or a browser from caching a
-  ## gated read, and `nosniff` keeps a sniffing browser from reinterpreting the
-  ## body. A HEAD gets the same headers and the length a GET would answer, and no
-  ## body: RFC 9110 §9.3.2.
+  ## gated read, and security headers protect against sniffing/framing.
   var headers = newHttpHeaders()
   headers["Content-Type"] = "application/json"
   headers["Cache-Control"] = "no-store"
-  headers["X-Content-Type-Options"] = "nosniff"
+  addSecurityHeaders(headers, isHtml = false)
   # Declared here, not by `respond`: it would otherwise measure the empty HEAD
   # payload and answer `Content-Length: 0`, which is not the length a GET answers.
   headers["Content-Length"] = $body.len
   await request.respond(int(status), headers, body)
+
+proc respondTooManyRequests(request: Request, body: string,
+                            retryAfterS = 60): Future[void] {.async.} =
+  var headers = newHttpHeaders()
+  headers["Content-Type"] = "application/json"
+  headers["Cache-Control"] = "no-store"
+  headers["Retry-After"] = $retryAfterS
+  addSecurityHeaders(headers, isHtml = false)
+  headers["Content-Length"] = $body.len
+  await request.respond(int(Http429), headers, body)
 
 proc respondMethodNotAllowed(request: Request, allow = "GET"): Future[void] {.async.} =
   ## D11 point 4: the refusal names the methods the surface answers. A HEAD gets
@@ -444,7 +483,7 @@ proc respondMethodNotAllowed(request: Request, allow = "GET"): Future[void] {.as
   var headers = newHttpHeaders()
   headers["Content-Type"] = "application/json"
   headers["Cache-Control"] = "no-store"
-  headers["X-Content-Type-Options"] = "nosniff"
+  addSecurityHeaders(headers, isHtml = false)
   headers["Allow"] = allow
   let full = "{\"error\":{\"type\":\"method_not_allowed\",\"message\":" & $ %allow & "}}"
   headers["Content-Length"] = $full.len
@@ -574,25 +613,134 @@ proc resolveStaticPath*(requestPath: string): string =
 proc notFoundBody(): string =
   "{\"error\":{\"type\":\"not_found\",\"message\":\"no such path\"}}"
 
+# --------------------------------------------------------- SHA-256 (FIPS 180-4) ---
+
+const Sha256K: array[64, uint32] = [
+  0x428a2f98'u32, 0x71374491'u32, 0xb5c0fbcf'u32, 0xe9b5dba5'u32,
+  0x3956c25b'u32, 0x59f111f1'u32, 0x923f82a4'u32, 0xab1c5ed5'u32,
+  0xd807aa98'u32, 0x12835b01'u32, 0x243185be'u32, 0x550c7dc3'u32,
+  0x72be5d74'u32, 0x80deb1fe'u32, 0x9bdc06a7'u32, 0xc19bf174'u32,
+  0xe49b69c1'u32, 0xefbe4786'u32, 0x0fc19dc6'u32, 0x240ca1cc'u32,
+  0x2de92c6f'u32, 0x4a7484aa'u32, 0x5cb0a9dc'u32, 0x76f988da'u32,
+  0x983e5152'u32, 0xa831c66d'u32, 0xb00327c8'u32, 0xbf597fc7'u32,
+  0xc6e00bf3'u32, 0xd5a79147'u32, 0x06ca6351'u32, 0x14292967'u32,
+  0x27b70a85'u32, 0x2e1b2138'u32, 0x4d2c6dfc'u32, 0x53380d13'u32,
+  0x650a7354'u32, 0x766a0abb'u32, 0x81c2c92e'u32, 0x92722c85'u32,
+  0xa2bfe8a1'u32, 0xa81a664b'u32, 0xc24b8b70'u32, 0xc76c51a3'u32,
+  0xd192e819'u32, 0xd6990624'u32, 0xf40e3585'u32, 0x106aa070'u32,
+  0x19a4c116'u32, 0x1e376c08'u32, 0x2748774c'u32, 0x34b0bcb5'u32,
+  0x391c0cb3'u32, 0x4ed8aa4a'u32, 0x5b9cca4f'u32, 0x682e6ff3'u32,
+  0x748f82ee'u32, 0x78a5636f'u32, 0x84c87814'u32, 0x8cc70208'u32,
+  0x90befffa'u32, 0xa4506ceb'u32, 0xbef9a3f7'u32, 0xc67178f2'u32
+]
+
+template rotr32(x, n: uint32): uint32 =
+  (x shr n) or (x shl (32'u32 - n))
+
+proc sha256Bytes*(data: string): array[32, byte] =
+  var h: array[8, uint32] = [
+    0x6a09e667'u32, 0xbb67ae85'u32, 0x3c6ef372'u32, 0xa54ff53a'u32,
+    0x510e527f'u32, 0x9b05688c'u32, 0x1f83d9ab'u32, 0x5be0cd19'u32
+  ]
+  let bitLen = uint64(data.len) * 8'u64
+  let rem = (data.len + 1) mod 64
+  let padZeros = if rem <= 56: 56 - rem else: 120 - rem
+  let totalLen = data.len + 1 + padZeros + 8
+  var buf = newSeq[byte](totalLen)
+  for i in 0 ..< data.len:
+    buf[i] = byte(data[i])
+  buf[data.len] = 0x80'u8
+  for i in 0 ..< 8:
+    buf[totalLen - 8 + i] = byte((bitLen shr uint64((7 - i) * 8)) and 0xff'u64)
+
+  var w: array[64, uint32]
+  var offset = 0
+  while offset < totalLen:
+    for i in 0 ..< 16:
+      let j = offset + i * 4
+      w[i] = (uint32(buf[j]) shl 24) or (uint32(buf[j + 1]) shl 16) or
+             (uint32(buf[j + 2]) shl 8) or uint32(buf[j + 3])
+    for i in 16 ..< 64:
+      let s0 = rotr32(w[i - 15], 7'u32) xor rotr32(w[i - 15], 18'u32) xor
+               (w[i - 15] shr 3'u32)
+      let s1 = rotr32(w[i - 2], 17'u32) xor rotr32(w[i - 2], 19'u32) xor
+               (w[i - 2] shr 10'u32)
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3]
+    var e = h[4]; var f = h[5]; var g = h[6]; var hh = h[7]
+    for i in 0 ..< 64:
+      let S1 = rotr32(e, 6'u32) xor rotr32(e, 11'u32) xor rotr32(e, 25'u32)
+      let ch = (e and f) xor ((not e) and g)
+      let temp1 = hh + S1 + ch + Sha256K[i] + w[i]
+      let S0 = rotr32(a, 2'u32) xor rotr32(a, 13'u32) xor rotr32(a, 22'u32)
+      let maj = (a and b) xor (a and c) xor (b and c)
+      let temp2 = S0 + maj
+      hh = g; g = f; f = e; e = d + temp1
+      d = c; c = b; b = a; a = temp1 + temp2
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh
+    offset += 64
+
+  for i in 0 ..< 8:
+    result[i * 4]     = byte((h[i] shr 24) and 0xff'u32)
+    result[i * 4 + 1] = byte((h[i] shr 16) and 0xff'u32)
+    result[i * 4 + 2] = byte((h[i] shr 8) and 0xff'u32)
+    result[i * 4 + 3] = byte(h[i] and 0xff'u32)
+
+proc sha256Hex*(data: string): string =
+  const hexDigits = "0123456789abcdef"
+  let digest = sha256Bytes(data)
+  result = newString(64)
+  for i in 0 ..< 32:
+    result[i * 2] = hexDigits[int(digest[i] shr 4)]
+    result[i * 2 + 1] = hexDigits[int(digest[i] and 0x0f'u8)]
+
 # -------------------------------------------------------------- admin gate ---
 #
-# DEC-20. One shared token, one cookie, no identity. The gate is deliberately the
-# smallest thing that can hold: a file read, a constant-time compare, and a table
-# in memory. Every gated answer is a fixed body, so nothing the caller sent is
-# ever echoed back and there is no path from a `Cookie` header into a log line.
+# DEC-20 / AU-02 / AU-04 / AU-05. Stat-cached token file reader, fixed-32-byte
+# SHA-256 constant-time comparison, per-IP rate limiting + bounded tarpit, and
+# immediate session revocation on token rotation.
+
+type
+  TokenCacheEntry = object
+    mtimeSec: int64
+    mtimeNsec: int64
+    size: int64
+    ino: uint64
+    dev: uint64
+    value: Option[string]
+
+var tokenFileCache = initTable[string, TokenCacheEntry]()
 
 proc readTokenFile(path: string): Option[string] =
+  var st: Stat
+  if posix.stat(path.cstring, st) != 0 or not S_ISREG(st.st_mode):
+    tokenFileCache.del(path)
+    return none(string)
+  let mSec = int64(st.st_mtim.tv_sec)
+  let mNsec = int64(st.st_mtim.tv_nsec)
+  let fSize = int64(st.st_size)
+  let fIno = uint64(st.st_ino)
+  let fDev = uint64(st.st_dev)
+  if tokenFileCache.hasKey(path):
+    let cached = tokenFileCache[path]
+    if cached.mtimeSec == mSec and cached.mtimeNsec == mNsec and
+       cached.size == fSize and cached.ino == fIno and cached.dev == fDev:
+      return cached.value
   var raw: string
   try:
-    if not fileExists(path):
-      return none(string)
     raw = readFile(path)
   except CatchableError:
+    tokenFileCache.del(path)
     return none(string)
   let token = raw.strip()
-  if token.len == 0:
-    return none(string)
-  some(token)
+  let val = if token.len == 0: none(string) else: some(token)
+  if tokenFileCache.len >= 32:
+    tokenFileCache.clear()
+  tokenFileCache[path] = TokenCacheEntry(
+    mtimeSec: mSec, mtimeNsec: mNsec, size: fSize,
+    ino: fIno, dev: fDev, value: val)
+  val
 
 proc adminTokenPath*(): string =
   ## Resolved per request so the environment is the only place the path is set:
@@ -602,9 +750,8 @@ proc adminTokenPath*(): string =
   if fromEnv.len > 0: fromEnv else: DefaultAdminTokenFile
 
 proc readAdminToken*(): Option[string] =
-  ## Read on every request, so replacing the file rotates the token without a
-  ## restart. A file that is missing, unreadable or only whitespace is one answer:
-  ## no token. The caller turns that into a 404, never into an open gate.
+  ## Stat-cached per request, so replacing the file rotates the token without a
+  ## restart and without open/read syscalls on cache hits.
   readTokenFile(adminTokenPath())
 
 proc readAdminWriteToken*(): Option[string] =
@@ -616,17 +763,62 @@ proc readAdminWriteToken*(): Option[string] =
   readTokenFile(path)
 
 proc constantTimeEquals*(actual, supplied: string): bool =
-  ## No early return and no short-circuit on length: the loop always runs to the
-  ## longer of the two, and a length difference is folded into the same result
-  ## instead of deciding it. What an attacker learns from timing is the length of
-  ## their own input, which they already know.
-  var diff = if actual.len == supplied.len: 0'u8 else: 1'u8
-  let spans = max(actual.len, supplied.len)
-  for index in 0 ..< spans:
-    let a = if index < actual.len: uint8(actual[index]) else: 0'u8
-    let b = if index < supplied.len: uint8(supplied[index]) else: 0'u8
-    diff = diff or (a xor b)
+  ## Fixed 32-byte SHA-256 comparison with a volatile accumulator: never leaks
+  ## the secret's length via timing and never short-circuits on mismatch.
+  let ha = sha256Bytes(actual)
+  let hb = sha256Bytes(supplied)
+  var diff {.volatile.}: byte = 0
+  for i in 0 ..< 32:
+    diff = diff or (ha[i] xor hb[i])
   diff == 0
+
+proc sanitizeIpKey(raw: string): string =
+  var s = raw.strip()
+  if s.len > 64:
+    s.setLen(64)
+  result = newStringOfCap(s.len)
+  for ch in s:
+    if ord(ch) >= 0x20 and ord(ch) < 0x7f:
+      result.add ch
+  result = result.strip()
+  if result.len == 0:
+    result = "direct"
+
+proc trustProxyEffective(cfg: Config): bool =
+  if cfg.hasTrustProxyHeaders: cfg.trustProxyHeaders
+  else: cfg.listenHost in ["127.0.0.1", "::1"]
+
+proc clientIp*(gateway: Gateway, request: Request): string =
+  ## Real client IP key for per-IP rate limiting. Trusts CF-Connecting-IP /
+  ## X-Forwarded-For only when behind a trusted local proxy (or explicitly opted in).
+  if trustProxyEffective(gateway.cfg):
+    for v in headerValues(request.headers, "CF-Connecting-IP"):
+      let trimmed = v.strip()
+      if trimmed.len > 0:
+        return sanitizeIpKey(trimmed)
+    for v in headerValues(request.headers, "X-Forwarded-For"):
+      let comma = v.find(',')
+      let first = (if comma >= 0: v[0 ..< comma] else: v).strip()
+      if first.len > 0:
+        return sanitizeIpKey(first)
+  if request.remoteIp.len > 0:
+    return sanitizeIpKey(request.remoteIp)
+  "direct"
+
+proc logSecurityAlert*(gateway: Gateway, kind, detail: string) =
+  ## Rate-limited stderr audit line (<= 1 per AuthAuditIntervalS), summarizing
+  ## suppressed events. Never receives or logs credentials or cookies.
+  let now = epochTime()
+  if gateway.authAuditLastLog > 0 and now - gateway.authAuditLastLog < AuthAuditIntervalS:
+    inc gateway.authAuditSuppressed
+    return
+  let suppressed = gateway.authAuditSuppressed
+  gateway.authAuditSuppressed = 0
+  gateway.authAuditLastLog = now
+  var line = "kori: " & kind & " " & detail
+  if suppressed > 0:
+    line.add " (suppressed=" & $suppressed & ")"
+  stderr.writeLine(line)
 
 proc bearerValue*(request: Request): string =
   ## The `Bearer` scheme only, case-insensitive, and the whole remaining value is
@@ -697,6 +889,69 @@ proc pruneLoginFailures*(gateway: Gateway, now: float) =
     if now - at < AdminLoginWindowS:
       kept.add at
   gateway.loginFailures = kept
+  var emptyIps: seq[string]
+  for ip, times in gateway.loginFailuresByIp:
+    var ipKept: seq[float]
+    for at in times:
+      if now - at < AdminLoginWindowS:
+        ipKept.add at
+    if ipKept.len == 0:
+      emptyIps.add ip
+    else:
+      gateway.loginFailuresByIp[ip] = ipKept
+  for ip in emptyIps:
+    gateway.loginFailuresByIp.del(ip)
+
+proc pruneIpBucket(gateway: Gateway, ip: string, now: float): int =
+  if not gateway.loginFailuresByIp.hasKey(ip):
+    return 0
+  var kept: seq[float]
+  for at in gateway.loginFailuresByIp[ip]:
+    if now - at < AdminLoginWindowS:
+      kept.add at
+  if kept.len == 0:
+    gateway.loginFailuresByIp.del(ip)
+    return 0
+  gateway.loginFailuresByIp[ip] = kept
+  kept.len
+
+proc isIpAuthBlocked*(gateway: Gateway, ip: string, now: float): bool =
+  pruneIpBucket(gateway, ip, now) >= MaxAdminLoginFailures
+
+proc recordAuthFailure*(gateway: Gateway, ip: string, now: float): int =
+  discard pruneIpBucket(gateway, ip, now)
+  if not gateway.loginFailuresByIp.hasKey(ip) and
+     gateway.loginFailuresByIp.len >= MaxTrackedIps:
+    pruneLoginFailures(gateway, now)
+    if gateway.loginFailuresByIp.len >= MaxTrackedIps:
+      var oldestIp = ""
+      var oldestAt = 0.0
+      for existing, times in gateway.loginFailuresByIp:
+        let latest = if times.len > 0: times[^1] else: 0.0
+        if oldestIp.len == 0 or latest < oldestAt:
+          oldestIp = existing
+          oldestAt = latest
+      if oldestIp.len > 0:
+        gateway.loginFailuresByIp.del(oldestIp)
+  if gateway.loginFailuresByIp.hasKey(ip):
+    if gateway.loginFailuresByIp[ip].len < MaxAdminLoginFailures:
+      gateway.loginFailuresByIp[ip].add now
+    result = gateway.loginFailuresByIp[ip].len
+  else:
+    gateway.loginFailuresByIp[ip] = @[now]
+    result = 1
+
+proc authTarpit*(gateway: Gateway, failures: int): Future[void] {.async.} =
+  ## Progressive delay capped at 1000 ms and bounded to MaxTarpitInFlight slots
+  ## so a flood of bad logins never starves the worker pool.
+  let delayMs = min(1000, 100 * max(failures, 1))
+  if delayMs <= 0 or gateway.tarpitInFlight >= MaxTarpitInFlight:
+    return
+  inc gateway.tarpitInFlight
+  try:
+    await sleepAsync(delayMs)
+  finally:
+    dec gateway.tarpitInFlight
 
 proc headerIs*(request: Request, name, want: string): bool =
   ## Exact, case-insensitive header *name* (the table already is), exact value.
@@ -706,67 +961,89 @@ proc headerIs*(request: Request, name, want: string): bool =
       return true
   false
 
+proc sessionMatchesToken(session: AdminSession,
+                         readToken, writeToken: Option[string]): bool =
+  if session.tokenHash.len == 0:
+    return false
+  case session.scope
+  of asRead:
+    readToken.isSome and
+      constantTimeEquals(sha256Hex(readToken.get), session.tokenHash)
+  of asWrite:
+    writeToken.isSome and
+      constantTimeEquals(sha256Hex(writeToken.get), session.tokenHash)
+
 proc adminWriteGate*(gateway: Gateway, request: Request): AdminWriteGate =
-  ## DEC-27. The same constant-time compare as the read gate, then three facts the
-  ## read gate does not need: the session's scope, the token that minted it, and
-  ## the header a cross-site form cannot set.
+  ## DEC-27 / AU-02 / AU-04. Constant-time SHA-256 compare, immediate deletion
+  ## of sessions minted by a rotated token, per-IP block before compare, and
+  ## CSRF header check on cookie writes.
   let token = readAdminWriteToken()
   if token.isNone:
     return awNoToken
+  let readToken = readAdminToken()
   let now = epochTime()
   pruneSessions(gateway, now)
   let cookie = sessionCookieValue(request)
   if cookie.len > 0 and gateway.sessions.hasKey(cookie):
     let session = gateway.sessions[cookie]
-    if session.expiresAt > now and session.scope == asWrite and
-       session.tokenHash == hash(token.get):
-      if headerIs(request, "X-Kori-Write", "1"):
-        return awOk
-      return awCsrf
+    if session.expiresAt > now and sessionMatchesToken(session, readToken, token):
+      if session.scope == asWrite:
+        if headerIs(request, "X-Kori-Write", "1"):
+          return awOk
+        return awCsrf
+    else:
+      gateway.sessions.del(cookie)
   let bearer = bearerValue(request)
-  if bearer.len > 0 and constantTimeEquals(token.get, bearer):
-    return awOk
-  # A credential that is valid for reads is authenticated but not allowed here.
-  let readToken = readAdminToken()
-  if readToken.isSome and bearer.len > 0 and
-     constantTimeEquals(readToken.get, bearer):
-    return awForbidden
-  if cookie.len > 0 and gateway.sessions.hasKey(cookie) and
-     gateway.sessions[cookie].expiresAt > now:
-    return awForbidden
+  if bearer.len > 0:
+    let ip = clientIp(gateway, request)
+    if isIpAuthBlocked(gateway, ip, now):
+      return awDenied
+    let writeOk = constantTimeEquals(token.get, bearer)
+    let readOk = readToken.isSome and constantTimeEquals(readToken.get, bearer)
+    if writeOk:
+      return awOk
+    if readOk:
+      return awForbidden
+  if cookie.len > 0 and gateway.sessions.hasKey(cookie):
+    let session = gateway.sessions[cookie]
+    if session.expiresAt > now and sessionMatchesToken(session, readToken, token):
+      return awForbidden
   awDenied
 
 proc adminGate*(gateway: Gateway, request: Request): AdminGate =
-  ## Session first: it is a table lookup, and a browser sends the cookie on every
-  ## request while a script sends the bearer. Either one is enough.
-  let token = readAdminToken()
-  if token.isNone:
+  ## Supports read-only, dual-token, and write-only deployments. Verifies
+  ## session.tokenHash against the active token for session.scope and evicts
+  ## immediately on mismatch; evaluates both read and write bearers without
+  ## short-circuiting.
+  let readToken = readAdminToken()
+  let writeToken = readAdminWriteToken()
+  if readToken.isNone and writeToken.isNone:
     return agNoToken
   let now = epochTime()
   pruneSessions(gateway, now)
   let cookie = sessionCookieValue(request)
   if cookie.len > 0 and gateway.sessions.hasKey(cookie):
     let session = gateway.sessions[cookie]
-    if session.expiresAt > now:
+    if session.expiresAt > now and sessionMatchesToken(session, readToken, writeToken):
       return agOk
+    gateway.sessions.del(cookie)
   let bearer = bearerValue(request)
-  if bearer.len > 0 and constantTimeEquals(token.get, bearer):
-    return agOk
-  # DEC-27, amended: the write token is a superset of the read one. It can already
-  # mint a write session, and a write session reads every GET; refusing the same
-  # credential as a bearer only forced a script to trade it for a cookie first.
-  let writeToken = readAdminWriteToken()
-  if bearer.len > 0 and writeToken.isSome and
-     constantTimeEquals(writeToken.get, bearer):
-    return agOk
+  if bearer.len > 0:
+    let ip = clientIp(gateway, request)
+    if isIpAuthBlocked(gateway, ip, now):
+      return agDenied
+    let readOk = readToken.isSome and constantTimeEquals(readToken.get, bearer)
+    let writeOk = writeToken.isSome and constantTimeEquals(writeToken.get, bearer)
+    if readOk or writeOk:
+      return agOk
   agDenied
 
 proc startSession*(gateway: Gateway, scope = asRead,
-                   tokenHash: Hash = Hash(0)): Option[string] =
+                   tokenHash = ""): Option[string] =
   ## A session id that is guessable is not a gate, so no CSPRNG means no session
   ## and the caller is told the surface is unavailable rather than let in.
-  ## DEC-27: the scope and the fingerprint of the token that minted it are stored
-  ## beside the expiry, so a write session cannot outlive a rotated write token.
+  ## AU-04: stores the SHA-256 hex digest of the token that minted the session
+  ## for both read and write scopes so token rotation revokes immediately.
   var bytes: array[AdminSessionBytes, byte]
   if not urandom(bytes):
     return none(string)
@@ -801,6 +1078,7 @@ proc respondGateDenied*(request: Request, page: bool): Future[void] {.async.} =
   ## 401 that names the problem. `no-store` keeps a browser from caching either.
   var headers = newHttpHeaders()
   headers["Cache-Control"] = "no-store"
+  addSecurityHeaders(headers, isHtml = false)
   if page and acceptsHtml(request):
     headers["Location"] = "/login.html"
     await request.respond(int(Http302), headers, "")
@@ -815,6 +1093,91 @@ proc respondGateMissing*(request: Request): Future[void] {.async.} =
   ## gated surface does not exist to a caller who cannot be authenticated. Never
   ## 401 and never 500: the answer is the same 404 an unknown path gets.
   await respondJson(request, Http404, notFoundBody())
+
+proc gateAdminRead(gateway: Gateway, request: Request,
+                   page: bool): Future[bool] {.async.} =
+  let readToken = readAdminToken()
+  let writeToken = readAdminWriteToken()
+  if readToken.isNone and writeToken.isNone:
+    await respondGateMissing(request)
+    return false
+  let now = epochTime()
+  let ip = clientIp(gateway, request)
+  let bearer = bearerValue(request)
+  if bearer.len > 0 and isIpAuthBlocked(gateway, ip, now):
+    gateway.logSecurityAlert("auth", "rate_limited ip=" & ip & " path=" & request.path)
+    await respondTooManyRequests(request, TooManyLoginsBody)
+    return false
+  case gateway.adminGate(request)
+  of agNoToken:
+    await respondGateMissing(request)
+    return false
+  of agDenied:
+    if bearer.len > 0:
+      let count = recordAuthFailure(gateway, ip, now)
+      gateway.logSecurityAlert("auth", "bearer_denied ip=" & ip & " path=" & request.path)
+      await authTarpit(gateway, count)
+    await respondGateDenied(request, page = page)
+    return false
+  of agOk:
+    return true
+
+proc gateApi(gateway: Gateway, request: Request): Future[bool] {.async.} =
+  let path = getEnv(ApiTokenEnv)
+  if path.len == 0:
+    return true
+  let now = epochTime()
+  let ip = clientIp(gateway, request)
+  let bearer = bearerValue(request)
+  if bearer.len > 0 and isIpAuthBlocked(gateway, ip, now):
+    gateway.logSecurityAlert("auth", "api_rate_limited ip=" & ip & " path=" & request.path)
+    await respondTooManyRequests(request, TooManyLoginsBody)
+    return false
+  let token = readTokenFile(path)
+  if token.isSome and bearer.len > 0 and constantTimeEquals(token.get, bearer):
+    return true
+  if bearer.len > 0:
+    let count = recordAuthFailure(gateway, ip, now)
+    gateway.logSecurityAlert("auth", "api_bearer_denied ip=" & ip & " path=" & request.path)
+    await authTarpit(gateway, count)
+  await respondJson(request, Http401, apiDeniedBody())
+  false
+
+# ------------------------------------------------------------- spend guard ---
+
+proc budgetExceededBody*(message: string): string =
+  "{\"error\":{\"type\":\"" & TokenBudgetExceeded & "\",\"message\":" &
+    jsonEscape(message) & "}}"
+
+proc checkGuard*(gateway: Gateway): Option[string] =
+  ## AU-06: opt-in spend & RPM circuit breaker over in-memory rolling samples.
+  let g = gateway.cfg.guard
+  if not hasGuard(g):
+    return none(string)
+  ensureLogSeeded(gateway)
+  let now = epochTime()
+  pruneGuardSamples(gateway, now)
+  var hourUsd = 0.0
+  var dayUsd = 0.0
+  var minuteReqs = 0
+  for sample in gateway.guardSamples:
+    let age = now - sample.at
+    if age <= GuardWindowS:
+      dayUsd += sample.costUsd
+    if age <= 3600.0:
+      hourUsd += sample.costUsd
+    if age <= 60.0:
+      inc minuteReqs
+  if g.maxRequestsPerMinute > 0 and minuteReqs >= g.maxRequestsPerMinute:
+    return some("rate limit exceeded: " & $minuteReqs & "/" &
+                $g.maxRequestsPerMinute & " requests in the last minute")
+  if g.maxUsdPerHour > 0 and hourUsd >= g.maxUsdPerHour:
+    return some("hourly spend cap reached ($" & formatFloat(hourUsd, ffDecimal, 4) &
+                " / $" & formatFloat(g.maxUsdPerHour, ffDecimal, 4) & ")")
+  if g.maxUsdPerDay > 0 and dayUsd >= g.maxUsdPerDay:
+    return some("daily spend cap reached ($" & formatFloat(dayUsd, ffDecimal, 4) &
+                " / $" & formatFloat(g.maxUsdPerDay, ffDecimal, 4) & ")")
+  none(string)
 
 # ------------------------------------------------------------ config write ---
 # DEC-27. The only mutation the admin surface accepts: two switch maps, patched
@@ -835,11 +1198,34 @@ proc adminBadBody*(message: string): string =
 
 proc handleAdminOverrides(gateway: Gateway,
                           request: Request): Future[void] {.async.} =
+  let writeToken = readAdminWriteToken()
+  if writeToken.isNone:
+    await respondGateMissing(request)
+    return
+  let now = epochTime()
+  let ip = clientIp(gateway, request)
+  let bearer = bearerValue(request)
+  if bearer.len > 0 and isIpAuthBlocked(gateway, ip, now):
+    gateway.logSecurityAlert("auth", "rate_limited ip=" & ip & " path=" & request.path)
+    await respondTooManyRequests(request, TooManyLoginsBody)
+    return
   case gateway.adminWriteGate(request)
   of awNoToken: await respondGateMissing(request); return
-  of awDenied: await respondGateDenied(request, page = false); return
-  of awForbidden: await respondJson(request, Http403, writeScopeBody()); return
-  of awCsrf: await respondJson(request, Http403, csrfHeaderBody()); return
+  of awDenied:
+    if bearer.len > 0:
+      let count = recordAuthFailure(gateway, ip, now)
+      gateway.logSecurityAlert("auth", "bearer_denied ip=" & ip & " path=" & request.path)
+      await authTarpit(gateway, count)
+    await respondGateDenied(request, page = false)
+    return
+  of awForbidden:
+    gateway.logSecurityAlert("auth", "write_forbidden ip=" & ip & " path=" & request.path)
+    await respondJson(request, Http403, writeScopeBody())
+    return
+  of awCsrf:
+    gateway.logSecurityAlert("auth", "csrf_denied ip=" & ip & " path=" & request.path)
+    await respondJson(request, Http403, csrfHeaderBody())
+    return
   of awOk: discard
 
   if request.body.len > MaxOverridesBodyBytes:
@@ -1030,8 +1416,8 @@ proc handleAdminOverrides(gateway: Gateway,
 
 proc handleSessionLogin(gateway: Gateway,
                         request: Request): Future[void] {.async.} =
-  ## DEC-20 §6 and §8, as narrowed by DEC-21: the window throttles a *failed*
-  ## attempt, never the credential.
+  ## AU-02 / AU-04: per-IP rate limit checked BEFORE comparing credentials,
+  ## non-short-circuit dual compare, SHA-256 session token hash, and bounded tarpit.
   if request.httpMethod != "POST":
     await respondMethodNotAllowed(request, allow = "POST")
     return
@@ -1041,7 +1427,11 @@ proc handleSessionLogin(gateway: Gateway,
     await respondGateMissing(request)
     return
   let now = epochTime()
-  pruneLoginFailures(gateway, now)
+  let ip = clientIp(gateway, request)
+  if isIpAuthBlocked(gateway, ip, now):
+    gateway.logSecurityAlert("auth", "login_rate_limited ip=" & ip & " path=/session/login")
+    await respondTooManyRequests(request, TooManyLoginsBody)
+    return
   var supplied = ""
   if request.body.len <= MaxLoginBodyBytes:
     try:
@@ -1052,20 +1442,19 @@ proc handleSessionLogin(gateway: Gateway,
     except CatchableError:
       # A body that is not this shape is a failed login, not a 400.
       discard
-  # DEC-27: the write token logs in with write scope; the read token keeps the
-  # thirty-day session it always had.
+  # Evaluate both comparisons unconditionally so timing cannot distinguish scopes.
+  let writeMatch = writeToken.isSome and constantTimeEquals(writeToken.get, supplied)
+  let readMatch = token.isSome and constantTimeEquals(token.get, supplied)
   var scope = asRead
   var matchedToken = ""
-  if supplied.len > 0 and writeToken.isSome and
-     constantTimeEquals(writeToken.get, supplied):
+  if supplied.len > 0 and writeMatch:
     scope = asWrite
     matchedToken = writeToken.get
-  elif supplied.len > 0 and token.isSome and
-       constantTimeEquals(token.get, supplied):
+  elif supplied.len > 0 and readMatch:
     scope = asRead
     matchedToken = token.get
   if matchedToken.len > 0:
-    let sessionId = startSession(gateway, scope, hash(matchedToken))
+    let sessionId = startSession(gateway, scope, sha256Hex(matchedToken))
     if sessionId.isNone:
       await respondJson(request, Http500,
         "{\"error\":{\"type\":\"session_unavailable\",\"message\":\"no session could be created\"}}")
@@ -1074,13 +1463,12 @@ proc handleSessionLogin(gateway: Gateway,
     let ttl = if scope == asWrite: AdminWriteSessionTtlS else: AdminSessionTtlS
     headers["Set-Cookie"] = sessionCookie(sessionId.get, int(ttl))
     headers["Cache-Control"] = "no-store"
+    addSecurityHeaders(headers, isHtml = false)
     await request.respond(int(Http204), headers, "")
     return
-  # A failed attempt: over the limit it is a 429 and the list is not appended to.
-  if gateway.loginFailures.len >= MaxAdminLoginFailures:
-    await respondJson(request, Http429, TooManyLoginsBody)
-    return
-  gateway.loginFailures.add now
+  let count = recordAuthFailure(gateway, ip, now)
+  gateway.logSecurityAlert("auth", "login_failed ip=" & ip & " path=/session/login")
+  await authTarpit(gateway, count)
   await respondJson(request, Http401, adminDeniedBody())
 
 proc handleSessionLogout(gateway: Gateway,
@@ -1096,6 +1484,23 @@ proc handleSessionLogout(gateway: Gateway,
   var headers = newHttpHeaders()
   headers["Set-Cookie"] = sessionCookie("", 0)
   headers["Cache-Control"] = "no-store"
+  addSecurityHeaders(headers, isHtml = false)
+  await request.respond(int(Http204), headers, "")
+
+proc handleSessionLogoutAll(gateway: Gateway,
+                            request: Request): Future[void] {.async.} =
+  ## AU-04: requires an authenticated admin credential, revokes every session
+  ## in memory, and clears the caller's cookie.
+  if request.httpMethod != "POST":
+    await respondMethodNotAllowed(request, allow = "POST")
+    return
+  if not await gateway.gateAdminRead(request, page = false):
+    return
+  gateway.sessions.clear()
+  var headers = newHttpHeaders()
+  headers["Set-Cookie"] = sessionCookie("", 0)
+  headers["Cache-Control"] = "no-store"
+  addSecurityHeaders(headers, isHtml = false)
   await request.respond(int(Http204), headers, "")
 
 proc handleStatic(gateway: Gateway,
@@ -1113,17 +1518,15 @@ proc handleStatic(gateway: Gateway,
   # DEC-20 §3. The five pages carry the numbers, so they sit behind the gate.
   # `/login.html` and `/assets/*`, `/fonts/*` stay open.
   if isGatedPage(path):
-    case gateway.adminGate(request)
-    of agNoToken: await respondGateMissing(request); return
-    of agDenied: await respondGateDenied(request, page = true); return
-    of agOk: discard
+    if not await gateway.gateAdminRead(request, page = true):
+      return
 
   let entry = gateway.staticFiles[path]
   var headers: HttpHeaders
   headers["Content-Type"] = entry.contentType
   headers["Content-Length"] = $entry.body.len
   headers["Cache-Control"] = cacheControlFor(path)
-  headers["X-Content-Type-Options"] = "nosniff"
+  addSecurityHeaders(headers, isHtml = path.endsWith(".html"))
   # A HEAD gets the same headers and no body; the length is the body's.
   await request.respond(200, headers, entry.body)
 
@@ -1159,16 +1562,14 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
     else:
       let deep = queryValue(parseQuery(request.query), "deep")
       if deep.isSome and deep.get.toLowerAscii() notin ["0", "false", "no"]:
-        case gateway.adminGate(request)
-        of agNoToken: await respondGateMissing(request)
-        of agDenied: await respondGateDenied(request, page = false)
-        of agOk: await respondJson(request, Http200, gateway.deepHealthJson())
+        if await gateway.gateAdminRead(request, page = false):
+          await respondJson(request, Http200, gateway.deepHealthJson())
       else:
         await respondJson(request, Http200, healthzJson())
   elif path == "/v1/models":
-    if not apiGate(request):
-      await respondJson(request, Http401, apiDeniedBody())
-    elif request.httpMethod notin ["GET", "HEAD"]:
+    if not await gateway.gateApi(request):
+      return
+    if request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request, allow = "GET, HEAD")
     else:
       await respondJson(request, Http200, gateway.modelsJson())
@@ -1176,19 +1577,18 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
     await gateway.handleSessionLogin(request)
   elif path == "/session/logout":
     await gateway.handleSessionLogout(request)
+  elif path == "/session/logout-all":
+    await gateway.handleSessionLogoutAll(request)
   elif path == "/metrics":
     if request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request, allow = "GET, HEAD")
     else:
-      case gateway.adminGate(request)
-      of agNoToken: await respondGateMissing(request)
-      of agDenied: await respondGateDenied(request, page = false)
-      of agOk:
+      if await gateway.gateAdminRead(request, page = false):
         let body = gateway.metricsText()
         var headers: HttpHeaders
         headers["Content-Type"] = "text/plain; version=0.0.4; charset=utf-8"
         headers["Cache-Control"] = "no-store"
-        headers["X-Content-Type-Options"] = "nosniff"
+        addSecurityHeaders(headers, isHtml = false)
         headers["Content-Length"] = $body.len
         await request.respond(200, headers, body)
   elif path == "/admin/overrides":
@@ -1200,10 +1600,7 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
     if request.httpMethod notin ["GET", "HEAD"]:
       await respondMethodNotAllowed(request)
     else:
-      case gateway.adminGate(request)
-      of agNoToken: await respondGateMissing(request)
-      of agDenied: await respondGateDenied(request, page = false)
-      of agOk:
+      if await gateway.gateAdminRead(request, page = false):
         if path == "/admin/state":
           await respondJson(request, Http200, gateway.stateJson())
         elif path == "/admin/log":
@@ -1213,21 +1610,33 @@ proc routeRequest(gateway: Gateway, request: sink Request): Future[void] {.async
         else:
           await respondJson(request, Http404, notFoundBody())
   elif path == "/v1/chat/completions":
-    if not apiGate(request):
-      await respondJson(request, Http401, apiDeniedBody())
-    elif request.httpMethod != "POST":
+    if not await gateway.gateApi(request):
+      return
+    if request.httpMethod != "POST":
       await respondMethodNotAllowed(request, allow = "POST")
     else:
-      await gateway.handleChat(asCaller(request))
+      let guardTrip = checkGuard(gateway)
+      if guardTrip.isSome:
+        inc gateway.metrics.budgetExceededTotal
+        gateway.logSecurityAlert("guard", "budget_exceeded path=/v1/chat/completions")
+        await respondTooManyRequests(request, budgetExceededBody(guardTrip.get))
+      else:
+        await gateway.handleChat(asCaller(request))
   elif path == "/v1/systemone":
-    if not apiGate(request):
-      await respondJson(request, Http401, apiDeniedBody())
-    elif gateway.cfg.systemone.len == 0:
+    if not await gateway.gateApi(request):
+      return
+    if gateway.cfg.systemone.len == 0:
       await respondJson(request, Http404, notFoundBody())
     elif request.httpMethod != "POST":
       await respondMethodNotAllowed(request, allow = "POST")
     else:
-      await gateway.handleSystemone(asCaller(request))
+      let guardTrip = checkGuard(gateway)
+      if guardTrip.isSome:
+        inc gateway.metrics.budgetExceededTotal
+        gateway.logSecurityAlert("guard", "budget_exceeded path=/v1/systemone")
+        await respondTooManyRequests(request, budgetExceededBody(guardTrip.get))
+      else:
+        await gateway.handleSystemone(asCaller(request))
   else:
     # Last in the chain on purpose: /healthz, /admin/* and /v1/* keep their
     # priority, so the D11 envelope is untouched by the static surface.
@@ -1285,11 +1694,15 @@ proc reloadConfig*(gateway: Gateway): bool =
     discard posix.close(gateway.log.fd)
     gateway.log = reopened
     gateway.logLines = log_store.countLines(fresh.logPath)
+    gateway.logSeeded = false
+    gateway.recentLogs.setLen(0)
+    gateway.guardSamples.setLen(0)
   else:
     # Same file: keep the fd and its byte counter, take the new policy.
     gateway.log.rotateBytes = fresh.logRotateBytes
     gateway.log.keep = fresh.logKeep
 
+  let hadGuard = hasGuard(gateway.cfg.guard)
   # Router state follows a leg by name. A leg that disappeared loses its state,
   # which is correct: nothing will dial it again. A leg that was added starts
   # fresh, which is the same state a restart would have given it.
@@ -1305,6 +1718,10 @@ proc reloadConfig*(gateway: Gateway): bool =
       if oldLeg.name != leg.name:
         continue
       runtime[index] = oldRuntime[oldIndex]
+      # AU-07: rotated or resized key pools must not inherit stale cooldowns.
+      if oldLeg.apiKeys != leg.apiKeys:
+        runtime[index].keyIndex = 0
+        runtime[index].keyCooling.setLen(0)
       # The config may have rotated the seed token on disk; a token this process
       # refreshed is newer than the file only when the file still carries the old
       # one, so the in-memory value wins when it is not expired.
@@ -1322,6 +1739,8 @@ proc reloadConfig*(gateway: Gateway): bool =
   gateway.cfg = fresh
   gateway.legs = runtime
   gateway.oauth = oauth
+  if hasGuard(fresh.guard) and not hadGuard and gateway.guardSamples.len == 0:
+    seedGuardSamples(gateway)
   # DEC-19: a System One leg's state follows its name across a reload for the
   # same reason a chat leg's does.
   var freshSoRuntime = newSeq[SystemoneRuntime](fresh.systemone.len)
@@ -1333,6 +1752,10 @@ proc reloadConfig*(gateway: Gateway): bool =
       break
   gateway.systemone = freshSoRuntime
   gateway.credentialRefs = credentialRefs(path, fresh.legs.len)
+  try:
+    gateway.configModifiedAt = rfc3339(getLastModificationTime(path).local)
+  except CatchableError:
+    discard
   inc gateway.reloads
   gateway.lastReloadAt = nowStamp()
   gateway.lastReloadError = ""
