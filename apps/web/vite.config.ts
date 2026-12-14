@@ -1,5 +1,7 @@
 import { defineConfig } from "vite";
 
+const apiTarget = `http://127.0.0.1:${process.env.KORI_PORT || "8787"}`;
+
 // Four server-rendered pages plus the sign-in page, no client router: every page is its own HTML
 // entry and the shared module is bundled once. Inputs are relative to this folder, so no Node path
 // helpers are needed.
@@ -20,9 +22,9 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/admin": "http://127.0.0.1:4019",
-      "/healthz": "http://127.0.0.1:4019",
-      "/session": "http://127.0.0.1:4019",
+      "/admin": apiTarget,
+      "/healthz": apiTarget,
+      "/session": apiTarget,
     },
   },
 });

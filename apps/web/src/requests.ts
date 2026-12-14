@@ -7,6 +7,7 @@ import { fetchLog, fetchState } from "./api";
 import { clear, el, q, qq, show } from "./dom";
 import { bytesLabel, clock, mbLabel, rfc3339, spanLabel } from "./format";
 import { buildLogRow } from "./logtable";
+import type { BuiltRow } from "./logtable";
 import { initShell, setSentence, setUp, startLoop } from "./shell";
 import type { AdminLog, LogRow } from "./types";
 
@@ -47,8 +48,13 @@ let lastLog: AdminLog | null = null;
 let lastNewest: string | null = null;
 let lastLines = 0;
 let routesReady = false;
-// The rows after the prompt-size filter: j/k and expand index into what is on screen, not the page.
-let visibleRows: LogRow[] = [];
+interface RenderedRow extends BuiltRow {
+  key: string;
+  caret: Element | null;
+}
+
+// The rows currently in the tbody after the prompt-size filter: j/k and expand toggle in place.
+let renderedRows: RenderedRow[] = [];
 
 function rowKey(row: LogRow): string {
   return `${row.ts}|${row.route}|${row.status}|${row.latency_ms}`;
@@ -165,6 +171,23 @@ function renderCaption(log: AdminLog): void {
   node.appendChild(document.createTextNode(", " + rest.join(" \u00B7 ")));
 }
 
+function syncRowSelection(focus = false): void {
+  let openIndex = -1;
+  if (S.openKey) openIndex = renderedRows.findIndex((r) => r.key === S.openKey);
+  if (S.sel >= renderedRows.length) S.sel = renderedRows.length - 1;
+  if (S.openKey && openIndex < 0) S.openKey = null;
+
+  renderedRows.forEach((item, i) => {
+    const open = i === openIndex;
+    item.tr.classList.toggle("sel", S.sel === i);
+    if (item.toggle) item.toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (item.caret) item.caret.textContent = open ? "\u02C5" : "\u203A";
+    if (item.detail) item.detail.hidden = !open;
+  });
+
+  if (focus && S.sel >= 0) renderedRows[S.sel]?.tr.focus();
+}
+
 function renderRows(log: AdminLog): void {
   const tbody = q("[data-log]");
   const table = q("[data-log-table]");
@@ -174,7 +197,7 @@ function renderRows(log: AdminLog): void {
 
   const loaded = log.rows;
   const rows = shownRows(log);
-  visibleRows = rows;
+  renderedRows = [];
   const isEmpty = rows.length === 0;
   show(table, !isEmpty);
   show(pager, !isEmpty);
@@ -220,26 +243,15 @@ function renderRows(log: AdminLog): void {
     return;
   }
 
-  let openIndex = -1;
-  if (S.openKey) openIndex = rows.findIndex((r) => rowKey(r) === S.openKey);
-  if (S.sel >= rows.length) S.sel = rows.length - 1;
-  if (S.openKey && openIndex < 0) S.openKey = null;
-
   rows.forEach((row, i) => {
     const built = buildLogRow(row, true);
-    const open = i === openIndex;
-    if (built.toggle) built.toggle.setAttribute("aria-expanded", open ? "true" : "false");
-    const caret = built.toggle?.querySelector(".caret");
-    if (caret) caret.textContent = open ? "\u02C5" : "\u203A";
-    if (built.detail) built.detail.hidden = !open;
-    if (S.sel === i) built.tr.classList.add("sel");
+    const key = rowKey(row);
+    renderedRows.push({ ...built, key, caret: built.toggle?.querySelector(".caret") ?? null });
 
     const toggle = () => {
       S.sel = i;
-      S.openKey = open ? null : rowKey(row);
-      renderRows(log);
-      const focusTbody = q("[data-log]");
-      if (S.sel >= 0 && focusTbody) qq<HTMLTableRowElement>("tr.row", focusTbody)[S.sel]?.focus();
+      S.openKey = S.openKey === key ? null : key;
+      syncRowSelection(true);
     };
     built.toggle?.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -249,6 +261,7 @@ function renderRows(log: AdminLog): void {
     tbody.appendChild(built.tr);
     if (built.detail) tbody.appendChild(built.detail);
   });
+  syncRowSelection(false);
 
   const older = q<HTMLButtonElement>("[data-older]");
   if (older) older.disabled = !log.more_older;
@@ -424,12 +437,10 @@ function bind(): void {
       moveSel(-1);
     } else if (e.key === "Enter" && S.sel >= 0 && lastLog) {
       e.preventDefault();
-      const row = visibleRows[S.sel];
-      if (row) {
-        S.openKey = S.openKey === rowKey(row) ? null : rowKey(row);
-        renderRows(lastLog);
-        const focusTbody = q("[data-log]");
-        if (S.sel >= 0 && focusTbody) qq<HTMLTableRowElement>("tr.row", focusTbody)[S.sel]?.focus();
+      const item = renderedRows[S.sel];
+      if (item) {
+        S.openKey = S.openKey === item.key ? null : item.key;
+        syncRowSelection(true);
       }
     } else if (e.key === "/") {
       e.preventDefault();
@@ -438,7 +449,7 @@ function bind(): void {
       if (S.sel >= 0 || S.openKey) {
         S.sel = -1;
         S.openKey = null;
-        if (lastLog) renderRows(lastLog);
+        syncRowSelection(false);
       } else {
         clearAll();
       }
@@ -448,12 +459,10 @@ function bind(): void {
 
 function moveSel(delta: number): void {
   if (!lastLog) return;
-  const count = visibleRows.length;
+  const count = renderedRows.length;
   if (count <= 0) return;
   S.sel = Math.max(0, Math.min(count - 1, S.sel + delta));
-  renderRows(lastLog);
-  const tbody = q("[data-log]");
-  if (tbody) qq<HTMLTableRowElement>("tr.row", tbody)[S.sel]?.focus();
+  syncRowSelection(true);
 }
 
 export function startRequests(): void {

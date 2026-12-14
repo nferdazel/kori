@@ -9,13 +9,13 @@ import {
   clock,
   compact,
   cooldownWindow,
-  mbLabel,
   num,
   pct,
   secs,
   spanLabel,
   windowLabel,
 } from "./format";
+import { stateKey, stateNode } from "./legstate";
 import { buildLogRow } from "./logtable";
 import { initShell, setSentence, setUp, startLoop } from "./shell";
 import type { AdminConfig, AdminLog, AdminState, LogRow, RouteLeg } from "./types";
@@ -28,6 +28,9 @@ interface Store {
 
 const store: Store = { state: null, log: null, config: null };
 const TAPE_LIMIT = 50;
+// Config changes rarely; fetch on load and at most every 60s (12 ticks).
+const CONFIG_REFRESH_MS = 60_000;
+let lastConfigAttemptMs = 0;
 
 // The prompt-size table needs a sample bigger than the state endpoint's `recent` cap, so it walks
 // /admin/log itself, once per page load. 200 is the endpoint's ceiling: a larger limit is a 400.
@@ -43,42 +46,6 @@ interface BucketSample {
 
 let bucketSample: BucketSample | null = null;
 let bucketReading = false;
-
-type StateKey = "ok" | "cooling" | "quota" | "unknown";
-
-function stateKey(leg: RouteLeg): StateKey {
-  if (leg.state === "ok") return "ok";
-  if (leg.state === "unknown") return "unknown";
-  return leg.last_failure_class === "quota_429" ? "quota" : "cooling";
-}
-
-function stateWord(leg: RouteLeg, nowMs: number): string {
-  const key = stateKey(leg);
-  if (key === "ok") return "ok";
-  if (key === "unknown") return "unknown";
-  if (key === "quota") {
-    const left = Math.max(0, Math.round((Date.parse(leg.cooling_until || "") - nowMs) / 60000));
-    return "quota, " + (left > 0 ? left + "m left" : "ending");
-  }
-  return "cooling";
-}
-
-function stateGlyph(leg: RouteLeg): string {
-  const key = stateKey(leg);
-  if (key === "ok") return "\u25CF";
-  if (key === "quota") return "\u2298";
-  if (key === "cooling") return "\u25D0";
-  return "?";
-}
-
-function stateNode(leg: RouteLeg, nowMs: number): HTMLElement {
-  const key = stateKey(leg);
-  const span = el("span", "state " + key);
-  span.appendChild(el("span", "dot"));
-  span.appendChild(document.createTextNode(stateGlyph(leg) + " " + stateWord(leg, nowMs)));
-  span.title = "state " + key;
-  return span;
-}
 
 function servingLeg(state: AdminState): RouteLeg | null {
   return state.routes.find((r) => r.state === "ok") ?? null;
@@ -100,12 +67,19 @@ function headerSentence(state: AdminState): { text: string; dead: boolean } {
   const w = state.window;
   const span = spanLabel(state);
   const cooling = routes.filter((r) => r.state === "cooling");
+  const skipped = routes.filter((r) => r.state === "skipped");
+  const active = routes.filter((r) => r.state !== "skipped");
   const serving = servingLeg(state);
-  const allUnknown = routes.length > 0 && routes.every((r) => r.state === "unknown");
+  const allUnknown = active.length > 0 && active.every((r) => r.state === "unknown");
+
+  if (routes.length > 0 && active.length === 0) {
+    return { text: "all routes skipped, no provider serving", dead: true };
+  }
 
   if (allUnknown && w.requests === 0) {
+    const tail = skipped.length > 0 ? `, ${skipped.length} skipped` : "";
     return {
-      text: `gateway started ${clock(state.gateway.started_at).slice(0, 5)}, no requests yet, no cooldowns`,
+      text: `gateway started ${clock(state.gateway.started_at).slice(0, 5)}, no requests yet, no cooldowns${tail}`,
       dead: false,
     };
   }
@@ -140,12 +114,20 @@ function headerSentence(state: AdminState): { text: string; dead: boolean } {
       parts.push(`${who} cooling until ${clock(leg.cooling_until)} (${leg.last_failure_class || "unknown"})`);
     }
   }
-  if (cooling.length === 0 && serving) parts.push("all routes ok");
+  if (cooling.length === 0 && serving) {
+    parts.push(
+      skipped.length > 0
+        ? `${active.filter((r) => r.state === "ok").length} ok, ${skipped.length} skipped`
+        : "all routes ok",
+    );
+  }
   if (cooling.length > 0 && serving) parts.push(`traffic on ${serving.name}`);
+  if (cooling.length > 0 && skipped.length > 0) parts.push(`${skipped.length} skipped`);
 
   if (w.requests === 1) {
     parts.push(`${w.failover_availability} failovers in 1 request`);
-  } else if (w.failover_capacity > 0) {    parts.push(`${w.failover_availability} failovers, ${w.failover_capacity} quota failovers ${span}`);
+  } else if (w.failover_capacity > 0) {
+    parts.push(`${w.failover_availability} failovers, ${w.failover_capacity} quota failovers ${span}`);
   } else {
     parts.push(`${w.failover_availability} failovers ${span}`);
   }
@@ -179,6 +161,8 @@ function renderStrip(): void {
         (leg.served_in_window ?? 0) === 0 ? "not used in this window" : "last success " + age(leg.last_success_at, nowMs);
     } else if (leg.state === "unknown") {
       where.textContent = "no requests yet";
+    } else if (leg.state === "skipped") {
+      where.textContent = "disabled (skipped)";
     } else {
       where.appendChild(el("span", "tok", leg.last_failure_class || "unknown"));
       where.appendChild(
@@ -617,40 +601,44 @@ function renderStateError(): void {
 }
 
 async function refresh(): Promise<boolean> {
+  const now = Date.now();
+  const needConfig = now - lastConfigAttemptMs >= CONFIG_REFRESH_MS;
+  if (needConfig) lastConfigAttemptMs = now;
+
   const [stateRes, logRes, cfgRes] = await Promise.all([
     fetchState(),
     fetchLog({ limit: TAPE_LIMIT }),
-    fetchConfig(),
+    needConfig ? fetchConfig() : Promise.resolve(null),
   ]);
-  if (cfgRes.ok) store.config = cfgRes.data;
+  if (cfgRes?.ok) store.config = cfgRes.data;
+  if (stateRes.ok) store.state = stateRes.data;
+  if (logRes.ok) store.log = logRes.data;
 
-  let ok = false;
+  const ok = stateRes.ok;
   if (stateRes.ok) {
-    store.state = stateRes.data;
-    ok = true;
     setUp(stateRes.data.gateway.started_at);
     const sentence = headerSentence(stateRes.data);
     setSentence(sentence.text, sentence.dead);
     renderStrip();
     renderReadouts();
-    renderEvents();
-    renderRecent();
     renderShare();
   } else {
     renderStateError();
   }
 
   if (logRes.ok) {
-    store.log = logRes.data;
     renderTape();
-    if (store.state) renderEvents();
-    if (store.state) renderRecent();
   } else if (!store.log) {
     const plot = q("[data-tape]");
     if (plot) plot.hidden = true;
     show(q("[data-tape-empty]"), true);
     const empty = q("[data-tape-empty]");
     if (empty) empty.textContent = "the log endpoint did not answer";
+  }
+
+  if (store.state && (stateRes.ok || logRes.ok)) {
+    renderEvents();
+    renderRecent();
   }
 
   renderFooter();
@@ -663,28 +651,3 @@ export function startOverview(): void {
   renderBuckets();
   void loadBucketSample();
 }
-
-// Exposed for the verification harness: lets a page be driven with a snapshot without a binary.
-export function __setStoreForTest(s: Store, buckets?: LogRow[]): void {
-  store.state = s.state;
-  store.log = s.log;
-  store.config = s.config;
-  if (s.state) {
-    setUp(s.state.gateway.started_at);
-    const sentence = headerSentence(s.state);
-    setSentence(sentence.text, sentence.dead);
-    renderStrip();
-    renderReadouts();
-    renderEvents();
-    renderRecent();
-    renderShare();
-  }
-  renderTape();
-  renderFooter();
-  if (buckets) {
-    bucketSample = { rows: buckets, pages: 1, more: false, failed: null };
-    renderBuckets();
-  }
-}
-
-export { mbLabel };
