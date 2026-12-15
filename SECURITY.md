@@ -19,16 +19,18 @@ credentials; redact them, and say that you redacted them.
 
 In scope:
 
-- The gateway surface: `POST /v1/chat/completions`, request parsing, the response written
-  back to the caller, streaming and tool-call passthrough.
-- Routing and fallback: leg selection, failure classification, cooldown, and the `502`
-  returned when every leg is dead.
-- The admin surface: `GET /admin/state`, `GET /admin/log`, `GET /admin/config`, including
-  credential redaction in the config response and the bounded log tail scan.
-- The request log: the ten keys, the single-write append, and the guarantee that no
-  header, body or credential reaches the file.
-- The edge as this repo configures it: the bearer token gate and the per-IP rate limit in
-  `ops/caddy/Caddyfile.kori.example`.
+- The gateway surface: `POST /v1/chat/completions`, `POST /v1/systemone`, `GET /v1/models`, raw
+  request-target validation, `KORI_API_TOKEN_FILE` bearer auth, streaming, and tool-call passthrough.
+- Routing and fallback: leg selection, failure classification, cooldowns, `guard` spend/RPM limits,
+  and upstream TLS/framing bounds.
+- The admin and session surface: `/admin/{state,log,config,overrides}`, `/session/{login,logout,logout-all}`,
+  `/metrics`, `/healthz?deep`, per-IP auth rate limiting, session revocation, CSP/security headers,
+  credential redaction, and bounded log tail scanning.
+- The request log: the nine core keys plus optional keys, single-write append, and the guarantee
+  that no header, body, cookie, or credential reaches the file.
+- The edge and container contract in this repository: path allowlists, `@bad_uri`, `import cf_aop`
+  mTLS, and bearer enforcement in `ops/caddy/Caddyfile.kori.example`, plus `/etc/kori-auth:ro,Z` in
+  `ops/systemd/kori-api.container`.
 - Anything in this repository that would expose a credential, a token or a prompt.
 
 Out of scope:
@@ -51,9 +53,10 @@ Out of scope:
 
 ## Credentials
 
-- Provider credentials live in one JSON config file, mode `0600`, outside every
-  repository. They are never committed, never baked into an image and never written to the
-  request log.
+- Provider credentials live in one JSON config file (`/etc/kori/config.json`, mode `0600`), outside
+  every repository. Auth tokens (`admin.token`, `api.token`, optional `admin-write.token`) live in a
+  separate read-only mount (`/etc/kori-auth:ro,Z`, mode `0600`). None are ever committed, baked into
+  an image, or written to the request log.
 - The edge bearer is generated on the host (`openssl rand -hex 32`) and never leaves it.
 - This repository stores templates only: `ops/env/kori-prod.env.example` and
   `ops/caddy/Caddyfile.kori.example` carry empty or placeholder values by design.

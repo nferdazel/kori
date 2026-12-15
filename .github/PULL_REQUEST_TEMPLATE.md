@@ -8,8 +8,8 @@
 - [ ] `./task nim` — result:
 - [ ] `./task web` (if `apps/web/` changed) — result:
 - [ ] `./ops/scripts/contract-check.sh .` — violations:
-- [ ] `gitleaks git --redact --no-banner .` — clean
-- [ ] dependency scan for the ecosystem touched (`npm audit --audit-level=high` for `apps/web`)
+- [ ] `./task secrets` (full-history gitleaks) — clean
+- [ ] `./task audit` (`pnpm audit --audit-level=high` for `apps/web`)
 - [ ] acceptance suite, when routing, fallback, log or the admin surface changed:
       `KORI_BIN=./apps/api/src/kori sh acceptance/run-all.sh`
 
