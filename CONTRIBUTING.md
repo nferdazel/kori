@@ -17,7 +17,7 @@ kori is an in-house LLM gateway with a single maintainer: one Nim binary that ex
 | Step | Command | Notes |
 |---|---|---|
 | Build | `./task nim` | `nim check`, `nimble test`, the static-embed drift check, the release build, then the acceptance self-test |
-| Ops scripts | `./task ops` | shellcheck plus the deploy, smoke, preflight, rollback and config dry runs; no podman, no network |
+| Ops scripts | `./task ops` | shellcheck plus all 7 ops dry-run suites (`deploy`, `smoke`, `preflight`, `rollback`, `config`, `release`, `phase2`); no podman, no network |
 | Dashboard | `./task web` | vite build in `apps/web`, then fail if the committed `dist` is stale |
 | Dependencies | `./task audit` | `pnpm audit --audit-level=high` on `apps/web`; needs the registry, so `gate` never runs it |
 | Secrets | `./task secrets` | gitleaks over the whole history, not just the commits a branch would publish |
@@ -29,10 +29,10 @@ The acceptance harness is the gate that matters most:
 KORI_BIN=./apps/api/src/kori sh acceptance/run-all.sh
 ```
 
-It proves failover, cooldown, the deadlines, the quota class, mid-stream abort, tool-call passthrough,
-a cold start, the all-dead `502`, the read-only dashboard and credential refresh against a real
-binary. A change to routing or logging is not done until it has a case there, or an existing case
-still passes for the right reason.
+It runs all 28 end-to-end cases (`a1`–`a28`), proving failover, cooldowns, deadlines, streaming,
+tool-call passthrough, OAuth refresh, admin auth/overrides, path/security hardening (`a27`), and
+protocol resilience (`a28`) against a real binary. A change to routing, auth, or logging is not done
+until it has a case there, or an existing case still passes for the right reason.
 
 CI also runs `./ops/scripts/contract-check.sh .`, the golden CI/CD rules every repository here shares,
 and a gitleaks job. Every job carries `timeout-minutes: 15` and caches its toolchain; a new job keeps

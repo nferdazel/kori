@@ -446,7 +446,7 @@ a caller string the provider rejects.
 
 ## DEC-20 — The admin surface has its own gate, inside the binary
 
-**Status:** accepted 2026-11-19.
+**Status:** accepted 2026-11-19; amended 2026-12-15 (`DEC-29`: `__Host-kori_admin` 7-day cookie, instant session revocation on token rotation, write-token-only read support, `POST /session/logout-all`, optional `KORI_API_TOKEN_FILE` on `/v1/*`).
 
 **Context.** `dash.qouver.com` served the dashboard and the three admin reads with no authentication.
 On 2026-11-18 Galih measured `200` with no auth challenge on `/`, `/admin/state`, `/admin/log`,
@@ -505,7 +505,7 @@ this one becomes the second lock instead of the only one.
 
 ## DEC-21 — The login window throttles a failed attempt, not the credential
 
-**Status:** accepted 2026-11-21. Narrows two sentences of `DEC-20`; `DEC-20`'s decision stands.
+**Status:** accepted 2026-11-21; superseded 2026-12-15 by `DEC-29` (per-real-client-IP pre-compare rate limiting with bounded progressive tarpit). Narrows two sentences of `DEC-20`; `DEC-20`'s decision stands.
 
 **Context.** `DEC-20` decided that five failed logins in five minutes answer `429`, counted
 globally. It did not say *when* in the handler the window is read, and the code read it before the
@@ -664,7 +664,7 @@ offers no hook") no longer applies. The upstream half is unchanged: `dial()` sti
 
 ## DEC-25 — jev is a System One leg on the plan that already pays for it, and never a chat leg
 
-**Status:** accepted 2026-11-25.
+**Status:** accepted 2026-11-25; amended 2026-12-15 (`DEC-29`: write-token-only deployments also open gated GETs; both read and write sessions bind to the SHA-256 digest of the active token).
 
 **Context.** The OpenCode Go plan lists `jev-1.14` next to the chat models, so the question was
 whether the decision model can ride the same subscription the gateway already uses instead of living
@@ -695,7 +695,7 @@ reaches the caller instead of failing over; that is a known gap, not addressed h
 
 ## DEC-26 — The header window is config, a one-leg gateway skips for 15 s, and a failed walk says what it means
 
-**Status:** accepted 2026-11-25.
+**Status:** accepted 2026-11-25; amended 2026-12-15 (`DEC-29`: write-token-only deployments also open gated GETs; both read and write sessions bind to the SHA-256 digest of the active token).
 
 **Context.** Three facts measured on qouver1 with the owner. First, of 103 requests since 16:24 WIB
 86 answered `200` and 7 hit a header timeout on a prompt whose median size was 64k tokens; the
@@ -733,7 +733,7 @@ honest body and `Retry-After`).
 
 ## DEC-27 — The dashboard may switch providers and model aliases off, and that is the only write
 
-**Status:** accepted 2026-11-25.
+**Status:** accepted 2026-11-25; amended 2026-12-15 (`DEC-29`: write-token-only deployments also open gated GETs; both read and write sessions bind to the SHA-256 digest of the active token).
 
 **Context.** Switching a provider off meant editing `/etc/kori/config.json` by hand and signalling the
 process. The config file also holds every provider credential, so any write surface is a way to
@@ -783,7 +783,7 @@ happened, never what the token was.
 
 ## DEC-28 — `systemone_balance` gives the System One door the chat door's weighted pick
 
-**Status:** accepted 2026-11-25.
+**Status:** accepted 2026-11-25; amended 2026-12-15 (`DEC-29`: write-token-only deployments also open gated GETs; both read and write sessions bind to the SHA-256 digest of the active token).
 
 **Context.** DEC-19 made `systemone.legs` a fallback chain walked in config order, and deliberately not
 a load balancer. That was written when jev had one usable endpoint. Since 2026-11-25 the gateway runs on
@@ -811,3 +811,41 @@ and a per-dial pick would move the model id mid-request.
 like a chat leg. The SWRR state lives in memory per leg and resets on restart, which is harmless at this
 volume. `systemone_balance: true` with `systemone` absent changes nothing, because there is no door to
 balance.
+
+---
+
+## DEC-29 — v0.12.0 security, runtime, and modularization hardening
+
+**Status:** accepted 2026-12-15; supersedes `DEC-21` and amends `DEC-20` and `DEC-27`.
+
+**Context.** A full security, performance, and architecture audit of `v0.11.0` identified a URL
+parser differential between Caddy's path denylist and `qummy`/`webby` decoding (`/v1%2f...` and
+`//x/v1/...`), an online brute-force oracle in `DEC-21`'s compare-first global login window,
+unrevoked 30-day read sessions across token rotation, unbounded streaming workers, synchronous DNS
+lookups on the event loop, 20 ms dispatcher polling, and a 6,000-line monolithic `kori.nim`.
+
+**Decision.**
+- **Defense-in-depth at both edge and binary**: `rawTargetPath` validates raw origin-form targets
+  before routing (`400` on `%`, `//`, `/..`, `\`, control chars); Caddy uses explicit path
+  allowlists + `@bad_uri` + private per-zone Cloudflare mTLS (`import cf_aop`); optional
+  `KORI_API_TOKEN_FILE` enforces fail-closed Bearer auth on `/v1/*` directly inside Kori.
+- **Per-IP auth rate limiting & session revocation**: auth failures (login and invalid Bearer) are
+  tracked per real client IP (`CF-Connecting-IP` / `X-Forwarded-For` when `trust_proxy_headers` is
+  effective, else peer IP) and rejected (`429`) **before** credential comparison, preventing online
+  brute-force without locking out the owner from another IP (superseding `DEC-21`). Comparisons use
+  fixed-32-byte SHA-256 constant-time equality with a bounded progressive tarpit and rate-limited
+  `stderr` audit logs. The session cookie is `__Host-kori_admin` (7-day read TTL, 12-hour write
+  TTL), both scopes bind to the active token's SHA-256 digest so rotating a `stat`-cached token file
+  immediately revokes existing sessions, write-token-only deployments open gated GETs, and
+  `POST /session/logout-all` clears all active sessions (amending `DEC-20` and `DEC-27`).
+- **Isolation, runtime & modular layout**: token files move to a read-only mount
+  (`/etc/kori-auth:ro,Z`), responses emit strict CSP/security headers directly, opt-in `guard`
+  caps hourly/daily spend and RPM (`429 budget_exceeded`), upstream sockets enforce TLS 1.2+ with
+  keep-alive pooling, async DNS caching, and stream duration/byte/concurrency bounds, `dispatcherLoop`
+  uses a non-blocking OS pipe wakeup and concurrent shutdown drain, and `kori.nim` splits into seven
+  acyclic modules under `apps/api/src/korilib/` compiled into the same single binary.
+
+**Consequences.** Browser sessions require re-login once after upgrading to `__Host-kori_admin`, and
+containerized deployments behind Caddy set `"trust_proxy_headers": true` in `config.json`. All 28
+acceptance cases (`a1`–`a28`, including security and protocol-resilience suites `a27`–`a28`) enforce
+these invariants in CI alongside Trivy CVE scanning and exact Cosign identity pinning.
