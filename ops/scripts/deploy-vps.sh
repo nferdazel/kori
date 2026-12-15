@@ -82,6 +82,7 @@ chmod 0600 "$LOG"
 # The config mount is a directory, so the OAuth refresh can write its temp file next to the
 # config and rename it into place. 0700 here, the file inside stays 0600.
 install -d -m 0700 "$APP_DIR/etc"
+install -d -m 0700 "$APP_DIR/auth"
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"; }
 die() { log "ERROR: $*"; exit 1; }
 

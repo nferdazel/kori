@@ -11,8 +11,27 @@ this one, is the answer to "what is live".
 
 ## [Unreleased]
 
+### Security
+
+- **Raw request-target validation (`TR-01`)**: `fromWire` and `routeRequest` validate the raw origin-form request target before routing, rejecting `%`, `//`, `/..`, `\`, control characters, and non-origin forms with `400` so URL normalization cannot bypass route gates.
+- **Optional `/v1/*` bearer gate (`AU-01`)**: setting `KORI_API_TOKEN_FILE` enforces fail-closed Bearer authentication on `/v1/chat/completions`, `/v1/models`, and `/v1/systemone` ahead of method checks, complementing edge bearer enforcement.
+- **Per-IP authentication rate limiting & constant-time SHA-256 compare (`AU-02`)**: replaced the global login-failure list with a bounded per-client-IP table (`CF-Connecting-IP` / `X-Forwarded-For` when `trust_proxy_headers` is enabled, or peer IP) checked before credential comparison, fixed-32-byte SHA-256 constant-time equality with non-short-circuit dual-token checks, bounded progressive tarpit, and rate-limited `stderr` audit logging without printing tokens or cookies.
+- **Session hardening & instant revocation (`AU-04`)**: switched the session cookie to `__Host-kori_admin`, reduced default read session TTL to 7 days (`604800s`), bound both read and write sessions to the active token's SHA-256 digest so file rotation revokes existing cookies immediately, enabled write-token-only deployments, and added `POST /session/logout-all`.
+- **Direct security headers & strict CSP (`FE-01`)**: Kori now emits `Content-Security-Policy` (HTML pages), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cross-Origin-Opener-Policy: same-origin` directly on responses, and sanitizes upstream `Content-Type` and OAuth `access_token` values against CRLF/control-character injection (`UP-06`).
+- **Spend & RPM circuit breaker (`AU-06`)**: added opt-in `guard` config (`max_usd_per_hour`, `max_usd_per_day`, `max_requests_per_minute`) returning `429 budget_exceeded` (`Retry-After: 60`) and exposing `kori_budget_exceeded_total` on `/metrics`.
+- **Upstream TLS, framing & runtime hardening (`UP-01`, `UP-05`, `UP-09`, `TR-05`)**: enforced minimum TLS 1.2 fail-closed on upstream sockets, bounded chunk/header/trailer reads and streaming duration/byte ceilings (`timeouts.total_stream_ms`, `timeouts.max_stream_bytes`, `ProxyInFlightCap`), enabled ELF hardening flags in `apps/api/Dockerfile`, replaced `posix.signal` with `sigaction` + `SIGPIPE` ignore, and hardened `writeFileAtomic` (`O_EXCL | O_NOFOLLOW`, `EINTR` retry, parent directory `fsync`).
+- **Edge, container & CI supply-chain hardening (`OP-01`..`OP-06`)**: switched `Caddyfile.kori.example` to explicit path allowlists, raw `{http.request.orig_uri}` guard, private `import cf_aop` mTLS, and static-only compression; mounted `/etc/kori-auth:ro,Z` with `MemorySwapMax=0`, `CPUQuota=150%`, and `:rw,Z` logs; gated `image-api` on `image-web`, pinned Cosign certificate identity, added SHA-256 verification for CI downloads, Trivy container CVE scanning, and Dependabot Docker updates.
+
+### Performance
+
+- **Event-driven dispatcher wakeup (`TR-02`)**: replaced 20 ms `sleepAsync` polling in `dispatcherLoop` with a non-blocking OS pipe wakeup using coalesced Dekker atomics.
+- **Non-blocking DNS cache & HTTP/1.1 keep-alive pool (`UP-02`, `UP-03`)**: added a 30 s TTL DNS cache backed by 2 background resolver threads (`AF_UNSPEC`) so `dial` never blocks the event loop, plus a bounded per-origin keep-alive socket pool (with strict framing invariants and transparent 1× stale-socket retry) and OpenSSL client TLS session caching.
+- **Zero-DOM hot-path JSON scanning & linear log tail (`UP-04`, `UP-07`, `AU-05`)**: replaced DOM `parseJson` in `chatFacts` with an iterative depth-1 scanner, combined multi-key rewrites into a single allocation, added a bounded SSE line-carry buffer for split usage chunks, rewrote `readLogTail` to O(N) backward chunk scanning with an 8 MiB cap, backed `/admin/state` `recent` + `log_file` from memory, and added `stat`-cached token file reads.
+- **Dashboard polling & DOM efficiency (`FE-02`, `FE-03`)**: paused background polling while the tab is hidden, reduced `/admin/config` polling to 60 s, skipped redundant `fetchLog` when `state.log_file` is present, and toggled request detail rows in place without rebuilding the table.
+
 ### Changed
 
+- **Modular internal layout (`AR-01`..`AR-04`)**: split `apps/api/src/kori.nim` into seven acyclic internal modules under `apps/api/src/korilib/` (`types`, `json_util`, `config`, `log_store`, `router`, `upstream`, `admin`) re-exported from `kori.nim` into the same single binary.
 - The HTTP transport moves from qummy 0.9.2 to 0.10.1. Zero breaking API changes: the
   `Request`/`respond` surface, `serverConfig` fields and the `413` framing check kori relies on
   are unchanged. The release adds opt-in middlewares, drain-aware health probes, precompressed
@@ -22,6 +41,12 @@ this one, is the answer to "what is live".
 - qummy is in the nimble registry now, so `kori.nimble` declares it by name
   (`qummy == 0.10.1`) instead of the git URL. The version stays pinned exactly; only the
   requirement form changed.
+- Transport metrics (`kori_transport_*`) and rate-limited `ErrorLevel` transport logs are wired into `/metrics` and `stderr`, with `overloadRetryAfter = 5` (`TR-04`).
+
+### Fixed
+
+- Fixed missing `return` after denial in `handleStatic` (`AU-03`), concurrent non-deadlocking shutdown drain with active socket cancellation (`TR-03`), SystemOne `probeInFlight` latch and 429 passthrough (`UP-08`), `reloadConfig` `configModifiedAt`/`keyCooling` refresh and `jsonFloat6` non-finite handling (`AU-07`), dashboard `skipped` leg state & reason filters (`FE-04`), and `deploy-vps.sh` `OPS_ONLY` edge sync + `smoke.sh` 0-byte log check (`OP-05`, `OP-06`).
+- Expanded acceptance & unit regression coverage (`a16`, `a24`, `a27`, new `a28-protocol-resilience.sh`, and perf bounds in `test_kori.nim`, `AR-05`).
 
 ## [0.11.0] - 2026-12-02
 

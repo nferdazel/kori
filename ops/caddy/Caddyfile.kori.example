@@ -41,6 +41,10 @@ ai.qouver.com {
 	# `remote_ip` already sees the Cloudflare edge address. Without it, the request log records
 	# that edge address instead of the real client; per-IP limiting lives at Cloudflare anyway.
 
+	# Private per-zone Cloudflare Origin CA + Authenticated Origin Pulls (mTLS).
+	# Defined in /etc/caddy/Caddyfile (`CN=qouver-aop-ca`), matching every other site on qouver1.
+	import cf_aop
+
 	# The host's shared header snippet. Every other site on qouver1 imports it; kori did not, so
 	# the origin answered with no HSTS, no X-Frame-Options and no Referrer-Policy at all
 	# (measured 2026-11-21: `curl -D- https://ai.qouver.com/v1/models` returned only
@@ -122,6 +126,9 @@ dash.qouver.com {
 		2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 \
 		2a06:98c0::/29 2c0f:f248::/32
 
+	# Private per-zone Cloudflare Origin CA + Authenticated Origin Pulls (mTLS).
+	import cf_aop
+
 	# Same shared snippet as the ai block, for the same reason: the dashboard is a page a browser
 	# loads, so `X-Frame-Options` and `Referrer-Policy` matter here most. Measured 2026-11-21:
 	# dash answered /login.html with only date/content-type/cache-control/vary/via/x-content-type,
@@ -139,7 +146,7 @@ dash.qouver.com {
 	# binary. `/v1/*`, `/healthz`, `/metrics`, and anything else answer 404 at the edge.
 	@allowed_dash path / /index.html /requests.html /routes.html /config.html /login.html \
 		/favicon.svg /assets/* /fonts/* \
-		/admin/state /admin/config /admin/log /admin/overrides /session/login /session/logout
+		/admin/state /admin/config /admin/log /admin/overrides /session/login /session/logout /session/logout-all
 
 	route {
 		respond @not_cloudflare "direct origin access is not allowed" 403

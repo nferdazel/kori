@@ -60,7 +60,10 @@ admin_code_auth() {
 # an explicit override for a manual run against a local binary.
 ADMIN_TOKEN="${KORI_ADMIN_TOKEN:-}"
 ADMIN_SOURCE="KORI_ADMIN_TOKEN"
-if [ -z "$ADMIN_TOKEN" ] && [ -r "$APP_DIR/etc/admin.token" ]; then
+if [ -z "$ADMIN_TOKEN" ] && [ -r "$APP_DIR/auth/admin.token" ]; then
+  ADMIN_TOKEN="$(tr -d '\r\n' <"$APP_DIR/auth/admin.token")"
+  ADMIN_SOURCE="$APP_DIR/auth/admin.token"
+elif [ -z "$ADMIN_TOKEN" ] && [ -r "$APP_DIR/etc/admin.token" ]; then
   ADMIN_TOKEN="$(tr -d '\r\n' <"$APP_DIR/etc/admin.token")"
   ADMIN_SOURCE="$APP_DIR/etc/admin.token"
 fi

@@ -61,8 +61,9 @@ AutoUpdate=local
 EnvironmentFile=/srv/qouver/apps/kori/env/kori-prod.env
 Volume=/srv/qouver/apps/kori/etc:/etc/kori:rw,Z
 Volume=/srv/qouver/apps/kori/logs:/var/log/kori:rw,Z
-# Optional read-only auth mount if token files (admin.token, api.token) are split out of /etc/kori:
-# Volume=/srv/qouver/apps/kori/auth:/etc/kori-auth:ro,Z
+# Read-only auth directory for token files (admin.token, admin-write.token, api.token),
+# kept separate from writable /etc/kori so runtime config writes cannot touch auth tokens.
+Volume=/srv/qouver/apps/kori/auth:/etc/kori-auth:ro,Z
 Exec=--config=/etc/kori/config.json --port=8787 --address=0.0.0.0 --log=/var/log/kori/requests.jsonl
 NoNewPrivileges=true
 DropCapability=ALL
