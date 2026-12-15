@@ -11,6 +11,8 @@ this one, is the answer to "what is live".
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-15
+
 ### Security
 
 - **Raw request-target validation (`TR-01`)**: `fromWire` and `routeRequest` validate the raw origin-form request target before routing, rejecting `%`, `//`, `/..`, `\`, control characters, and non-origin forms with `400` so URL normalization cannot bypass route gates.
