@@ -70,7 +70,8 @@ FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2
 
 # libssl3 + ca-certificates: the gateway dials providers over TLS. Without them the binary starts
 # and every leg fails at the first handshake, which reads as a provider outage.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
       ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 kori && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin kori
