@@ -1,7 +1,7 @@
 // The wire shapes of the three admin GETs, taken from DASHBOARD-surface.md §5 and the binary's
 // serialisers. Unknown is always null here; the page decides how to print it.
 
-export type LegState = "ok" | "cooling" | "unknown";
+export type LegState = "ok" | "cooling" | "unknown" | "skipped";
 
 export interface RouteLeg {
   name: string;
@@ -26,6 +26,8 @@ export interface WindowCounters {
   failover_capacity: number;
   tokens_in: number;
   tokens_out: number;
+  cost_usd?: number;
+  cost_known_requests?: number;
 }
 
 export interface FailoverEvent {
@@ -61,14 +63,25 @@ export interface GatewayInfo {
   listen: string;
 }
 
+export interface SystemoneLegState {
+  name: string;
+  model: string | null;
+  state: LegState;
+  cooling_until: string | null;
+  last_failure_class: string | null;
+  last_success_at: string | null;
+}
+
 export interface AdminState {
   generated_at: string;
   gateway: GatewayInfo;
   routes: RouteLeg[];
+  systemone?: SystemoneLegState[];
   window: WindowCounters;
   failover_events: FailoverEvent[];
   recent: LogRow[];
   limit: number;
+  log_file?: LogFile;
 }
 
 export interface LogFile {

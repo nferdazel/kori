@@ -32,6 +32,7 @@ export function initShell(page: string): void {
   if (arc) arc.setAttribute("stroke-dasharray", CIRC.toFixed(2));
   paintRing();
   paintRefreshed();
+  document.addEventListener("visibilitychange", onVisibility);
   window.setInterval(onTick, 1000);
 }
 
@@ -74,10 +75,19 @@ export function setUp(started: string): void {
 
 export function startLoop(fn: () => Promise<boolean>): void {
   refreshFn = fn;
+  if (document.visibilityState !== "hidden") void runRefresh();
+}
+
+function onVisibility(): void {
+  if (document.visibilityState === "hidden") return;
+  secsLeft = REFRESH_S;
+  paintRing();
+  paintRefreshed();
   void runRefresh();
 }
 
 function onTick(): void {
+  if (document.visibilityState === "hidden") return;
   paintRefreshed();
   secsLeft -= 1;
   if (secsLeft <= 0) {

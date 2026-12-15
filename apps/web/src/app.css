@@ -295,6 +295,7 @@ a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible
 .leg.is-cooling { border-top-color: var(--cooling); }
 .leg.is-quota { border-top-color: var(--quota); }
 .leg.is-unknown { border-top-color: var(--hairline); }
+.leg.is-skipped { border-top-color: var(--hairline); }
 
 .leg-top {
   display: flex;
@@ -338,6 +339,8 @@ a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible
 .state.quota { color: var(--quota); }
 .state.unknown { color: var(--ink-2); }
 .state.unknown .dot { background: transparent; border: 1px solid var(--ink-2); }
+.state.skipped { color: var(--ink-3); }
+.state.skipped .dot { background: transparent; border: 1px dashed var(--ink-3); }
 
 .leg-model {
   margin: 10px 0 0;

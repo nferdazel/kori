@@ -313,7 +313,7 @@ PY
 # ADMIN_TOKEN_FILE to a path it never creates together with ADMIN_TOKEN_WRITE=0.
 ADMIN_TOKEN_VALUE="acc-TEST-admin-token-SENTINEL-do-not-log"
 ADMIN_WRITE_TOKEN_VALUE="acc-TEST-admin-write-token-SENTINEL-do-not-log"
-ADMIN_COOKIE_NAME="kori_admin"
+ADMIN_COOKIE_NAME="__Host-kori_admin"
 
 admin_token_path() { printf '%s' "${ADMIN_TOKEN_FILE:-$RUN/admin.token}"; }
 
@@ -492,7 +492,7 @@ gate_header() { # gate_header <head-file> <name> -> every value of that header, 
      END { print out }'
 }
 
-gate_cookie_value() { # gate_cookie_value <head-file> -> the kori_admin value a Set-Cookie set
+gate_cookie_value() { # gate_cookie_value <head-file> -> the __Host-kori_admin value a Set-Cookie set
   tr -d '\r' <"$1" | awk -v n="$ADMIN_COOKIE_NAME" '
     index(tolower($1), "set-cookie:") == 1 {
       sub(/^[^:]*: */, ""); split($0, parts, ";")
@@ -501,10 +501,10 @@ gate_cookie_value() { # gate_cookie_value <head-file> -> the kori_admin value a 
     }'
 }
 
-gate_login() { # gate_login <outfile> <token> -> http code of a session login
-  _gl_out=$1; _gl_token=$2
+gate_login() { # gate_login <outfile> <token> [extra curl args...] -> http code of a session login
+  _gl_out=$1; _gl_token=$2; shift 2
   curl -sS -o "$_gl_out" -D "$_gl_out.head" -w '%{http_code}' --max-time 5 \
-    -X POST -H 'Content-Type: application/json' \
+    -X POST -H 'Content-Type: application/json' "$@" \
     --data-binary "{\"token\":\"$_gl_token\"}" "$GW_URL/session/login"
 }
 

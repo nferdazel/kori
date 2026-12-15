@@ -4,42 +4,10 @@
 import { fetchLog, fetchState } from "./api";
 import { clear, el, q, show } from "./dom";
 import { age, clock, cooldownWindow, num, secs, spanLabel, windowLabel } from "./format";
+import { stateNode } from "./legstate";
 import { initShell, setSentence, setUp, startLoop } from "./shell";
-import type { RouteLeg } from "./types";
 
 let lastState: Awaited<ReturnType<typeof fetchState>> | null = null;
-
-function stateKey(leg: RouteLeg): string {
-  if (leg.state === "ok") return "ok";
-  if (leg.state === "unknown") return "unknown";
-  return leg.last_failure_class === "quota_429" ? "quota" : "cooling";
-}
-
-function stateGlyph(leg: RouteLeg): string {
-  const key = stateKey(leg);
-  if (key === "ok") return "\u25CF";
-  if (key === "quota") return "\u2298";
-  if (key === "cooling") return "\u25D0";
-  return "?";
-}
-
-function stateWord(leg: RouteLeg, nowMs: number): string {
-  const key = stateKey(leg);
-  if (key === "ok") return "ok";
-  if (key === "unknown") return "unknown";
-  if (key === "quota") {
-    const left = Math.max(0, Math.round((Date.parse(leg.cooling_until || "") - nowMs) / 60000));
-    return "quota, " + (left > 0 ? left + "m left" : "ending");
-  }
-  return "cooling";
-}
-
-function stateNode(leg: RouteLeg, nowMs: number): HTMLElement {
-  const span = el("span", "state " + stateKey(leg));
-  span.appendChild(el("span", "dot"));
-  span.appendChild(document.createTextNode(stateGlyph(leg) + " " + stateWord(leg, nowMs)));
-  return span;
-}
 
 function render(): void {
   if (!lastState || !lastState.ok) return;
@@ -118,32 +86,38 @@ function setNote(logExists: boolean, path: string): void {
 }
 
 async function refresh(): Promise<boolean> {
-  const [stateRes, logRes] = await Promise.all([fetchState(), fetchLog({ limit: 1 })]);
-  if (stateRes.ok) {
-    lastState = stateRes;
-    setUp(stateRes.data.gateway.started_at);
-    const w = stateRes.data.window;
-    const cooling = stateRes.data.routes.filter((r) => r.state === "cooling").length;
-    const unknown = stateRes.data.routes.filter((r) => r.state === "unknown").length;
-    const parts: string[] = [];
-    if (w.requests === 0 && unknown === stateRes.data.routes.length) {
-      parts.push(`gateway started ${clock(stateRes.data.gateway.started_at).slice(0, 5)}, no requests yet`);
-    } else {
-      parts.push(`${stateRes.data.routes.filter((r) => r.state === "ok").length} ok`);
-      if (cooling) parts.push(`${cooling} cooling`);
-      if (unknown) parts.push(`${unknown} unknown`);
-      parts.push(`${w.requests} requests ${spanLabel(stateRes.data)}`);
-    }
-    setSentence(parts.join(", "), false);
-    render();
-    if (logRes.ok) setNote(logRes.data.file.exists, logRes.data.file.path);
-    const p = q("[data-footer-path]");
-    if (p) p.textContent = "log " + (logRes.ok ? logRes.data.file.path : "-");
-    const n = q("[data-footer-count]");
-    if (n) n.textContent = logRes.ok ? `${logRes.data.file.lines} lines` : "";
-    return true;
+  const stateRes = await fetchState();
+  if (!stateRes.ok) return false;
+  lastState = stateRes;
+  setUp(stateRes.data.gateway.started_at);
+  const w = stateRes.data.window;
+  const cooling = stateRes.data.routes.filter((r) => r.state === "cooling").length;
+  const unknown = stateRes.data.routes.filter((r) => r.state === "unknown").length;
+  const skipped = stateRes.data.routes.filter((r) => r.state === "skipped").length;
+  const parts: string[] = [];
+  if (w.requests === 0 && unknown === stateRes.data.routes.length) {
+    parts.push(`gateway started ${clock(stateRes.data.gateway.started_at).slice(0, 5)}, no requests yet`);
+  } else {
+    parts.push(`${stateRes.data.routes.filter((r) => r.state === "ok").length} ok`);
+    if (cooling) parts.push(`${cooling} cooling`);
+    if (unknown) parts.push(`${unknown} unknown`);
+    if (skipped) parts.push(`${skipped} skipped`);
+    parts.push(`${w.requests} requests ${spanLabel(stateRes.data)}`);
   }
-  return false;
+  setSentence(parts.join(", "), false);
+  render();
+
+  let file = stateRes.data.log_file ?? null;
+  if (!file) {
+    const logRes = await fetchLog({ limit: 1 });
+    if (logRes.ok) file = logRes.data.file;
+  }
+  if (file) setNote(file.exists, file.path);
+  const p = q("[data-footer-path]");
+  if (p) p.textContent = "log " + (file ? file.path : "-");
+  const n = q("[data-footer-count]");
+  if (n) n.textContent = file ? `${file.lines} lines` : "";
+  return true;
 }
 
 export function startRoutes(): void {

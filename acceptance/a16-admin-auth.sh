@@ -10,12 +10,14 @@
 # c  the right token as a bearer is 200 on /admin/state, /metrics and /admin/log
 # d  a dashboard page asked for as HTML without a cookie is a 302 to /login.html,
 #    while a JSON caller and /admin/state still learn why (401), and /login.html is open
-# e  POST /session/login answers 204 and sets kori_admin with all five attributes
+# e  POST /session/login answers 204 and sets __Host-kori_admin with 7d TTL and attributes
 # f  that cookie replays on /admin/state, then logout drops it and it is refused
 # g  a gateway with no token file answers 404 on the gated reads and 200 on /healthz
-# h  five wrong logins then 429 on the sixth, and the right token is 429 too
+# h  five wrong logins from an IP block that IP (429 even for the right token),
+#    while another IP still logs in immediately (204)
 # i  neither the token nor a session id reaches the request log
 # j  /v1/chat/completions is untouched
+# k  rotating admin.token swaps bearer auth and revokes existing read cookies without restart
 set -u
 ACC_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$ACC_DIR/lib.sh"
@@ -90,12 +92,12 @@ echo
 echo "=== A16e: POST /session/login sets the session cookie"
 assert_eq "A16e login with the right token is 204" \
   "$(gate_login "$RUN/a16-login" "$TOKEN")" "204"
-assert_present "A16e the cookie is named kori_admin" "$RUN/a16-login.head" "$ADMIN_COOKIE_NAME="
+assert_present "A16e the cookie is named __Host-kori_admin" "$RUN/a16-login.head" "$ADMIN_COOKIE_NAME="
 assert_present "A16e the cookie carries HttpOnly"    "$RUN/a16-login.head" "HttpOnly"
 assert_present "A16e the cookie carries Secure"      "$RUN/a16-login.head" "Secure"
 assert_present "A16e the cookie carries SameSite=Strict" "$RUN/a16-login.head" "SameSite=Strict"
 assert_present "A16e the cookie carries Path=/"      "$RUN/a16-login.head" "Path=/"
-assert_present "A16e the cookie carries Max-Age=2592000" "$RUN/a16-login.head" "Max-Age=2592000"
+assert_present "A16e the cookie carries Max-Age=604800" "$RUN/a16-login.head" "Max-Age=604800"
 value=$(gate_cookie_value "$RUN/a16-login.head")
 printf '%s' "$value" >"$RUN/a16-cookie"
 assert_eq "A16e the session id is 32 bytes base64url, so 43 characters" \
@@ -103,7 +105,7 @@ assert_eq "A16e the session id is 32 bytes base64url, so 43 characters" \
 assert_absent "A16e the session id is not a padded base64 value" \
   "$RUN/a16-cookie" "="
 [ -n "$value" ] && pass "A16e the cookie has a value" \
-  || fail "A16e the cookie has a value" "Set-Cookie carried no kori_admin value"
+  || fail "A16e the cookie has a value" "Set-Cookie carried no $ADMIN_COOKIE_NAME value"
 
 echo
 echo "=== A16f: the cookie replays, and logout kills it"
@@ -122,7 +124,9 @@ assert_eq "A16f the logged-out cookie is refused afterwards" \
 echo
 echo "=== A16g: no token file is a 404, not a 401 and not a 500 (contract 2)"
 gw_stop
-ADMIN_TOKEN_FILE="$RUN/no-such-dir/admin.token" ADMIN_TOKEN_WRITE=0 gw_start
+ADMIN_TOKEN_FILE="$RUN/no-such-dir/admin.token" ADMIN_TOKEN_WRITE=0 \
+  ADMIN_WRITE_TOKEN_FILE="$RUN/no-such-dir/admin-write.token" ADMIN_WRITE_TOKEN_WRITE=0 \
+  gw_start
 assert_eq "A16g /admin/state with no token file is 404" \
   "$(open_code /admin/state)" "404"
 assert_eq "A16g /metrics with no token file is 404" \
@@ -138,24 +142,28 @@ assert_eq "A16g a bearer does not open a gateway with no token file" \
        -H "Authorization: Bearer $TOKEN" "$GW_URL/admin/state")" "404"
 
 echo
-echo "=== A16h: five failed logins fill the window, and the credential still works (DEC-21)"
+echo "=== A16h: per-IP anti-oracle rate limit with zero owner lockout DoS (AU-02)"
 # A restart empties the failure counter and the session table, so the five below
 # are the only attempts this window has seen.
-unset ADMIN_TOKEN_FILE ADMIN_TOKEN_WRITE
+unset ADMIN_TOKEN_FILE ADMIN_TOKEN_WRITE ADMIN_WRITE_TOKEN_FILE ADMIN_WRITE_TOKEN_WRITE
 gw_stop; gw_start
+ATTACKER_IP="203.0.113.10"
+OWNER_IP="198.51.100.5"
 i=0
 while [ $i -lt 5 ]; do
   i=$((i + 1))
-  assert_eq "A16h failed login $i is 401" "$(gate_login "$RUN/a16-bad$i" "$WRONG")" "401"
+  assert_eq "A16h failed login $i from attacker IP is 401" \
+    "$(gate_login "$RUN/a16-bad$i" "$WRONG" -H "CF-Connecting-IP: $ATTACKER_IP")" "401"
 done
-# DEC-21: the window throttles the failed attempt, never the credential. The
-# sixth *wrong* login is 429, and the right token is still 204 — a lockout an
-# anonymous caller can trigger would keep the owner out of their own dashboard.
-assert_eq "A16h the sixth wrong login is 429" "$(gate_login "$RUN/a16-bad6" "$WRONG")" "429"
-assert_eq "A16h the right token still logs in inside the window" \
-  "$(gate_login "$RUN/a16-good-in-window" "$TOKEN")" "204"
-assert_eq "A16h a wrong login is still 429 after that" \
-  "$(gate_login "$RUN/a16-bad7" "$WRONG")" "429"
+# AU-02: once an attacker IP fills its window, both wrong AND right tokens from
+# that IP are blocked before verification (429, no online brute-force oracle),
+# while the owner from a different IP still logs in immediately (204).
+assert_eq "A16h the sixth wrong login from attacker IP is 429" \
+  "$(gate_login "$RUN/a16-bad6" "$WRONG" -H "CF-Connecting-IP: $ATTACKER_IP")" "429"
+assert_eq "A16h even the right token from the blocked attacker IP is 429" \
+  "$(gate_login "$RUN/a16-attacker-right" "$TOKEN" -H "CF-Connecting-IP: $ATTACKER_IP")" "429"
+assert_eq "A16h the owner from a different IP still logs in immediately with 204" \
+  "$(gate_login "$RUN/a16-owner-ok" "$TOKEN" -H "CF-Connecting-IP: $OWNER_IP")" "204"
 
 echo
 echo "=== A16i: the sentinel, over everything the log saw"
@@ -165,16 +173,25 @@ assert_absent "A16i a failed-login token never reached the request log" "$GW_LOG
 assert_absent "A16i the request log carries no cookie header" "$GW_LOG" "kori_admin="
 
 echo
-echo "=== A16k: the token rotates without a restart (contract 1)"
+echo "=== A16k: rotating admin.token swaps bearer auth and revokes read cookies (AU-04)"
 # The window from A16h is still open, so this restart clears the failure counter
 # as well as the session table.
-unset ADMIN_TOKEN_FILE ADMIN_TOKEN_WRITE
+unset ADMIN_TOKEN_FILE ADMIN_TOKEN_WRITE ADMIN_WRITE_TOKEN_FILE ADMIN_WRITE_TOKEN_WRITE
 gw_stop; gw_start
 assert_eq "A16k the fixture token opens the gate" "$(admin_code /admin/state)" "200"
+assert_eq "A16k minting a read session cookie before rotation is 204" \
+  "$(gate_login "$RUN/a16-k-login" "$TOKEN")" "204"
+kcookie=$(gate_cookie_value "$RUN/a16-k-login.head")
+assert_eq "A16k the read session cookie works before rotation" \
+  "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+       --cookie "$ADMIN_COOKIE_NAME=$kcookie" "$GW_URL/admin/state")" "200"
 ROTATED="acc-ROTATED-token-SENTINEL-do-not-log"
 printf '%s\n' "$ROTATED" >"$(admin_token_path)"
 assert_eq "A16k the old token is refused after the file changed" \
   "$(admin_code /admin/state)" "401"
+assert_eq "A16k the existing read session cookie is revoked immediately without restart" \
+  "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+       --cookie "$ADMIN_COOKIE_NAME=$kcookie" "$GW_URL/admin/state")" "401"
 assert_eq "A16k the new token is accepted with no restart" \
   "$(gate_code GET /admin/state -H "Authorization: Bearer $ROTATED")" "200"
 assert_eq "A16k the rotated token value never reached the request log" \

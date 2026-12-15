@@ -31,6 +31,7 @@ interface RowRefs {
 
 const rows = new Map<string, RowRefs>();
 let lastConfig: AdminConfig | null = null;
+let lastSnapshot: string | null = null;
 // Held while a PUT or its confirmation is open: the 5 s tick must not re-render the switches under
 // the pointer, and must not read a config the write has not finished changing.
 let writing = false;
@@ -45,12 +46,14 @@ function cfgBlock(title: string, hint: string | null, build: (panel: HTMLElement
   return panel;
 }
 
-function kvList(rows: Array<[string, string, string?]>): HTMLElement {
+function kvList(rows: Array<[string, string, string?, string?]>): HTMLElement {
   const dl = el("dl", "kv-list");
-  for (const [key, value, cls] of rows) {
+  for (const [key, value, cls, attr] of rows) {
     const row = el("div", "row");
     row.appendChild(el("dt", undefined, key));
-    row.appendChild(el("dd", cls || undefined, value));
+    const dd = el("dd", cls || undefined, value);
+    if (attr) dd.setAttribute(attr, "");
+    row.appendChild(dd);
     dl.appendChild(row);
   }
   return dl;
@@ -232,7 +235,7 @@ async function submit(
   const applied = res.data.applied === false ? "written, applies on reload" : "applied";
   const note = `${label}: ${applied}${res.data.reload_requested ? ", reload queued" : ""}`;
   if (cfg.ok) {
-    render(cfg.data);
+    render(cfg.data, true);
     setStatus(note);
   } else {
     setPending(key, false);
@@ -303,10 +306,25 @@ function renderWriteCount(config: AdminConfig): void {
   node.textContent = `${writes.count} dashboard write${writes.count === 1 ? "" : "s"}, ${last}`;
 }
 
-function render(config: AdminConfig): void {
+function configSnapshot(config: AdminConfig): string {
+  const states = Array.from(routeState.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return JSON.stringify([{ ...config, generated_at: "" }, states]);
+}
+
+function render(config: AdminConfig, force = false): void {
   const root = q("[data-config]");
   if (!root) return;
-  // The panel is rebuilt whole on every tick, so a switch holding focus is recorded and restored.
+  const nowMs = Date.now();
+  const snap = configSnapshot(config);
+  if (!force && snap === lastSnapshot) {
+    lastConfig = config;
+    const up = q("[data-cfg-uptime]", root);
+    if (up) up.textContent = uptime(config.started_at, nowMs);
+    return;
+  }
+  lastSnapshot = snap;
+
+  // When config or route state actually changed, rebuild whole and preserve switch focus.
   const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const focusedSwitch = focused?.dataset.switch ?? null;
   const focusedReset = focused?.dataset.reset ?? null;
@@ -314,7 +332,6 @@ function render(config: AdminConfig): void {
   rows.clear();
   clear(root);
   lastConfig = config;
-  const nowMs = Date.now();
 
   // Plan 6.6: when nothing serves, say it once at the top instead of letting the reader add up
   // every row. The 503 is what the caller gets, so the banner says 503.
@@ -326,11 +343,11 @@ function render(config: AdminConfig): void {
 
   root.appendChild(
     cfgBlock("Listener", "loopback \u00B7 reads and the override write", (panel) => {
-      const rows: Array<[string, string, string?]> = [
+      const rows: Array<[string, string, string?, string?]> = [
         ["listen", config.listen],
         ["version", config.version],
         ["started", clock(config.started_at)],
-        ["uptime", uptime(config.started_at, nowMs)],
+        ["uptime", uptime(config.started_at, nowMs), undefined, "data-cfg-uptime"],
         [
           "config file",
           config.config.path + (config.config.modified_at ? ` \u00B7 modified ${clock(config.config.modified_at)}` : ""),
@@ -560,6 +577,8 @@ function render(config: AdminConfig): void {
 function renderError(): void {
   const root = q("[data-config]");
   if (!root) return;
+  lastSnapshot = null;
+  rows.clear();
   clear(root);
   root.appendChild(el("p", "notice", `the config endpoint did not answer at ${clockFromMs(Date.now())}`));
 }

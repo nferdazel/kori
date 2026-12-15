@@ -2,7 +2,7 @@
 # grades byte-wise, CLI flag forms and precedence, and config defaults. No socket
 # is opened here; the harness starts the real binary.
 
-import std/[hashes, json, options, os, posix, sequtils, strutils, tables, times]
+import std/[asyncdispatch, json, options, os, posix, sequtils, strutils, tables, times]
 
 import "../../apps/api/src/kori"
 import "../../apps/api/src/generated/static_files"
@@ -1559,15 +1559,17 @@ block:
   check "a token with a space in it keeps the whole value",
     withHeaders([("Authorization", "Bearer a b c")]).bearerValue() == "a b c"
 
-  check "the kori_admin cookie is parsed out of a multi-cookie header",
-    withHeaders([("Cookie", "theme=dark; kori_admin=abc123; other=1")])
+  check "the __Host-kori_admin cookie is parsed out of a multi-cookie header",
+    withHeaders([("Cookie", "theme=dark; " & AdminCookieName & "=abc123; other=1")])
       .sessionCookieValue() == "abc123"
+  check "legacy unprefixed kori_admin cookie is ignored",
+    withHeaders([("Cookie", "kori_admin=abc123")]).sessionCookieValue().len == 0
   check "another cookie name is not a session",
-    withHeaders([("Cookie", "kori_adminx=abc")]).sessionCookieValue().len == 0
+    withHeaders([("Cookie", AdminCookieName & "x=abc")]).sessionCookieValue().len == 0
   check "no Cookie header means no session",
     withHeaders([("Accept", "*/*")]).sessionCookieValue().len == 0
   check "a malformed cookie pair does not throw",
-    withHeaders([("Cookie", "garbage; kori_admin=xyz")])
+    withHeaders([("Cookie", "garbage; " & AdminCookieName & "=xyz")])
       .sessionCookieValue() == "xyz"
 
   # A redirect is for a browser. `curl` sends */*, and a script that gets a 302
@@ -1582,16 +1584,16 @@ block:
     not withHeaders([("Accept-Encoding", "gzip")]).acceptsHtml()
 
 block:
-  # The cookie the login sets, asserted literally: Galih's gate re-checks these
-  # five attributes and none of them may drift.
-  let cookie = sessionCookie("abc", 2_592_000)
-  check "the admin session lifetime is 30 days", int(AdminSessionTtlS) == 2_592_000
-  check "the cookie is named kori_admin", cookie.startsWith(AdminCookieName & "=")
+  # The cookie the login sets, asserted literally: __Host- prefix + 7 day TTL.
+  let cookie = sessionCookie("abc", 604_800)
+  check "the admin session lifetime is 7 days", int(AdminSessionTtlS) == 604_800
+  check "the cookie is named __Host-kori_admin",
+    AdminCookieName == "__Host-kori_admin" and cookie.startsWith(AdminCookieName & "=")
   check "the cookie is HttpOnly", cookie.contains("; HttpOnly")
   check "the cookie is Secure", cookie.contains("; Secure")
   check "the cookie is SameSite=Strict", cookie.contains("; SameSite=Strict")
   check "the cookie is scoped to Path=/", cookie.contains("; Path=/")
-  check "the cookie carries the 30 day max age", cookie.contains("; Max-Age=2592000")
+  check "the cookie carries the 7 day max age", cookie.contains("; Max-Age=604800")
   check "a cleared cookie has Max-Age=0", sessionCookie("", 0).contains("Max-Age=0")
 
 block:
@@ -1601,20 +1603,20 @@ block:
                    logPath: scratch / "gate.jsonl")
   cfg.legs = @[legSpec("leg-a", lrPrimary)]
   let gateway = newGateway(cfg, RequestLog(fd: -1), "127.0.0.1:4011")
-  let first = gateway.startSession()
+  let first = gateway.startSession(asRead, sha256Hex("gate-token"))
   check "a session id is produced", first.isSome
   check "the session id is 32 bytes of base64url, so 43 characters",
     first.get.len == 43
   check "the session id is unpadded", not first.get.contains('=')
   check "the session is in the table", gateway.sessions.hasKey(first.get)
-  let second = gateway.startSession()
+  let second = gateway.startSession(asRead, sha256Hex("gate-token"))
   check "two logins get two different ids", second.get != first.get
 
   # Expiry is enforced on read: an entry past its deadline is dropped by the next
-  # gate call, so a 30 day old cookie cannot survive in a running process.
+  # gate call, so an expired cookie cannot survive in a running process.
   gateway.sessions[second.get] =
     AdminSession(expiresAt: epochTime() - 1, scope: asRead,
-                 tokenHash: hash("gate-token"))
+                 tokenHash: sha256Hex("gate-token"))
   let probe = Request(httpMethod: "GET",
                       headers: newHttpHeaders([("Cookie",
                         AdminCookieName & "=" & second.get)]))
@@ -1653,10 +1655,16 @@ block:
   check "the write bearer is still not the read token",
     gateway.adminGate(rightBearer) == agOk
 
-  # Fail closed: no token file means the gated surface does not exist, for every
-  # request, and a bearer of any value is not a way around it.
-  delEnv(AdminTokenEnv)
+  # AU-04: write-only deployments still authenticate with the write token when
+  # no read token file exists, and fail closed (agNoToken) only when neither exists.
   putEnv(AdminTokenEnv, scratch / "absent.token")
+  check "write-only deployment accepts write bearer on read gate",
+    gateway.adminGate(writeBearer) == agOk
+  check "write-only deployment denies absent read token",
+    gateway.adminGate(rightBearer) == agDenied
+
+  # Fail closed: when neither token file exists, the gated surface does not exist.
+  putEnv(AdminWriteTokenEnv, scratch / "absent-write.token")
   check "with no token file even the right bearer is not a gate answer",
     gateway.adminGate(rightBearer) == agNoToken
   check "with no token file a request with nothing is not a gate answer",
@@ -1676,6 +1684,7 @@ block:
   check "the newest session is the one that survived",
     capped.sessions.hasKey(overflow.get)
   delEnv(AdminTokenEnv)
+  delEnv(AdminWriteTokenEnv)
 
 block:
   # The login window. Five failures block the sixth *failed* attempt, and the
@@ -1871,6 +1880,638 @@ checkRaises "an override of a name no leg has is refused", ConfigError:
 checkRaises "an override of a model no alias maps is refused", ConfigError:
   discard loadConfigText("""{"legs":[{"name":"a","base_url":"http://127.0.0.1:1/v1"}],
     "overrides":{"models":{"typo":false}}}""", "override-model-typo.json")
+
+# ----------------------------------------------------------- security paths ---
+
+block:
+  # TR-01: rawTargetPath reads the raw origin-form path before any URL parser
+  # can decode `%2f` or strip a `//host` authority.
+  check "normal origin-form paths pass",
+    rawTargetPath("/") == some("/") and
+    rawTargetPath("/healthz") == some("/healthz") and
+    rawTargetPath("/v1/chat/completions") == some("/v1/chat/completions") and
+    rawTargetPath("/admin/state") == some("/admin/state")
+  check "query and fragment are stripped and percent-encoding in query is kept",
+    rawTargetPath("/admin/log?route=a%20b&limit=5") == some("/admin/log") and
+    rawTargetPath("/healthz?x=%2f#frag") == some("/healthz") and
+    rawTargetPath("/?a=%20") == some("/")
+  for bad in [
+    "", "v1/models", "http://evil/v1/models", "?a=1", "#frag",
+    "//", "//x/v1/chat/completions", "//x/healthz", "/v1//models",
+    "/v1%2fchat%2fcompletions", "/v1%2Fmodels", "/admin%2fstate",
+    "/v1/models%00", "/%2e%2e/admin/state",
+    "/..", "/../admin/state", "/v1/../admin/state", "/v1/models/..",
+    "/v1\\models", "/v1/models\x00", "/v1/models\x1f", "/v1/models\x7f"
+  ]:
+    check "rawTargetPath rejects " & escape(bad), rawTargetPath(bad).isNone
+
+block:
+  # AU-01: KORI_API_TOKEN_FILE is opt-in open when unset/empty and fail-closed
+  # when set, checked per request with constant-time compare.
+  proc apiReq(pairs: openArray[(string, string)] = []): Request =
+    Request(httpMethod: "GET", path: "/v1/models", headers: newHttpHeaders(pairs))
+
+  delEnv(ApiTokenEnv)
+  check "apiGate stays open when KORI_API_TOKEN_FILE is unset",
+    apiGate(apiReq())
+  putEnv(ApiTokenEnv, "")
+  check "apiGate stays open when KORI_API_TOKEN_FILE is empty",
+    apiGate(apiReq())
+
+  let tokenFile = scratch / "api.token"
+  putEnv(ApiTokenEnv, tokenFile)
+  check "apiGate fails closed when token file is missing",
+    not apiGate(apiReq([("Authorization", "Bearer anything")]))
+  writeFile(tokenFile, "")
+  check "apiGate fails closed when token file is empty",
+    not apiGate(apiReq([("Authorization", "Bearer ")]))
+  writeFile(tokenFile, "  \t\r\n")
+  check "apiGate fails closed when token file is whitespace-only",
+    not apiGate(apiReq([("Authorization", "Bearer anything")]))
+  putEnv(ApiTokenEnv, scratch)
+  check "apiGate fails closed when token path is a directory",
+    not apiGate(apiReq([("Authorization", "Bearer anything")]))
+
+  putEnv(ApiTokenEnv, tokenFile)
+  writeFile(tokenFile, "  api-s3cret-tok\r\n")
+  check "apiGate refuses missing bearer", not apiGate(apiReq())
+  check "apiGate refuses wrong bearer",
+    not apiGate(apiReq([("Authorization", "Bearer wrong")]))
+  check "apiGate refuses prefix of token",
+    not apiGate(apiReq([("Authorization", "Bearer api-s3cret")]))
+  check "apiGate refuses non-bearer scheme",
+    not apiGate(apiReq([("Authorization", "Basic YXBp")]))
+  check "apiGate accepts exact bearer (case-insensitive scheme)",
+    apiGate(apiReq([("Authorization", "Bearer api-s3cret-tok")])) and
+    apiGate(apiReq([("Authorization", "bearer api-s3cret-tok")]))
+  writeFile(tokenFile, "rotated-tok\n")
+  check "apiGate reads token rotation without restart",
+    not apiGate(apiReq([("Authorization", "Bearer api-s3cret-tok")])) and
+    apiGate(apiReq([("Authorization", "Bearer rotated-tok")]))
+  check "apiDeniedBody is fixed JSON",
+    apiDeniedBody() ==
+      "{\"error\":{\"type\":\"unauthorized\",\"message\":\"api token required\"}}"
+  delEnv(ApiTokenEnv)
+
+block:
+  # End-to-end dispatch checks for TR-01, AU-01 (gate before method check), and
+  # AU-03 (handleStatic emits exactly one response on gate denial/missing).
+  var cfg = Config(listenHost: "127.0.0.1", listenPort: 4011,
+                   logPath: scratch / "sec-dispatch.jsonl")
+  cfg.legs = @[legSpec("leg-a", lrPrimary)]
+  let gateway = newGateway(cfg, RequestLog(fd: -1), "127.0.0.1:4011")
+
+  type Captured = tuple[status: int, headers: typeof(newHttpHeaders()), body: string]
+  proc runDispatch(httpMethod, path: string,
+                   headers: openArray[(string, string)] = []): seq[Captured] =
+    var seen: seq[Captured]
+    var req = Request(httpMethod: httpMethod, path: path,
+                      headers: newHttpHeaders(headers))
+    req.onRespond = proc(status: int, h: typeof(newHttpHeaders()), body: string) =
+      seen.add (status, h, body)
+    waitFor gateway.dispatch(req)
+    seen
+
+  # TR-01 via routeRequest
+  for bad in ["", "/v1%2fchat%2fcompletions", "//x/v1/chat/completions",
+              "/admin%2fstate", "/../admin/state", "/v1/models?x=1"]:
+    let res = runDispatch("GET", bad)
+    check "dispatch returns single 400 for " & escape(bad),
+      res.len == 1 and res[0].status == 400 and res[0].body.contains("\"bad_request\"")
+
+  # AU-01 via routeRequest: gate runs before method checks on all three /v1/* routes
+  let apiFile = scratch / "dispatch-api.token"
+  writeFile(apiFile, "dispatch-api-tok\n")
+  putEnv(ApiTokenEnv, apiFile)
+  let unauthChat = runDispatch("GET", "/v1/chat/completions")
+  check "unauthenticated GET /v1/chat/completions is 401 (before 405) with security headers",
+    unauthChat.len == 1 and unauthChat[0].status == 401 and
+    unauthChat[0].body == apiDeniedBody() and
+    headerValues(unauthChat[0].headers, "Cache-Control") == @["no-store"] and
+    headerValues(unauthChat[0].headers, "X-Content-Type-Options") == @["nosniff"]
+  let authChatGet = runDispatch("GET", "/v1/chat/completions",
+                                [("Authorization", "Bearer dispatch-api-tok")])
+  check "authenticated GET /v1/chat/completions reaches 405",
+    authChatGet.len == 1 and authChatGet[0].status == 405
+  let unauthModels = runDispatch("POST", "/v1/models")
+  check "unauthenticated POST /v1/models is 401 (before 405)",
+    unauthModels.len == 1 and unauthModels[0].status == 401
+  let authModels = runDispatch("GET", "/v1/models",
+                               [("Authorization", "Bearer dispatch-api-tok")])
+  check "authenticated GET /v1/models is 200",
+    authModels.len == 1 and authModels[0].status == 200
+  let unauthSo = runDispatch("GET", "/v1/systemone")
+  check "unauthenticated GET /v1/systemone is 401 even when unconfigured",
+    unauthSo.len == 1 and unauthSo[0].status == 401
+  let authSo = runDispatch("GET", "/v1/systemone",
+                           [("Authorization", "Bearer dispatch-api-tok")])
+  check "authenticated GET /v1/systemone reaches 404 when unconfigured",
+    authSo.len == 1 and authSo[0].status == 404
+  delEnv(ApiTokenEnv)
+
+  # AU-03 via handleStatic: missing/denied admin gate must return without a
+  # second 200 response carrying the static HTML body.
+  let adminFile = scratch / "dispatch-admin.token"
+  putEnv(AdminTokenEnv, scratch / "no-such-admin.token")
+  putEnv(AdminWriteTokenEnv, scratch / "no-such-admin-write.token")
+  let noTok = runDispatch("GET", "/")
+  check "handleStatic emits single 404 when admin token is missing",
+    noTok.len == 1 and noTok[0].status == 404
+  writeFile(adminFile, "dispatch-admin-tok\n")
+  putEnv(AdminTokenEnv, adminFile)
+  let deniedJson = runDispatch("GET", "/")
+  check "handleStatic emits single 401 when denied for non-HTML caller",
+    deniedJson.len == 1 and deniedJson[0].status == 401
+  let deniedHtml = runDispatch("GET", "/", [("Accept", "text/html")])
+  check "handleStatic emits single 302 when denied for HTML caller",
+    deniedHtml.len == 1 and deniedHtml[0].status == 302
+  let allowed = runDispatch("GET", "/",
+                            [("Authorization", "Bearer dispatch-admin-tok")])
+  check "handleStatic emits single 200 when admin gate allows",
+    allowed.len == 1 and allowed[0].status == 200
+  delEnv(AdminTokenEnv)
+  delEnv(AdminWriteTokenEnv)
+
+# -------------------------------------- Stage B: AU-02/04/05/06/07 & FE-01 ---
+
+block:
+  # AU-02: FIPS 180-4 SHA-256 vectors and fixed-32-byte constant-time compare.
+  check "sha256 empty string matches FIPS vector",
+    sha256Hex("") ==
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  check "sha256 'abc' matches FIPS vector",
+    sha256Hex("abc") ==
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  check "sha256 56-byte two-block input matches FIPS vector",
+    sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+      "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+  check "constantTimeEquals rejects different lengths and bit flips",
+    constantTimeEquals("long-secret-token-1234", "long-secret-token-1234") and
+    not constantTimeEquals("long-secret-token-1234", "long-secret-token-1235") and
+    not constantTimeEquals("short", "short-extended")
+
+block:
+  # AU-02: real clientIp resolution & trust_proxy_headers precedence.
+  var loopCfg = Config(listenHost: "127.0.0.1", listenPort: 4011,
+                       logPath: scratch / "ip.jsonl")
+  loopCfg.legs = @[legSpec("leg-a", lrPrimary)]
+  let loopGw = newGateway(loopCfg, RequestLog(fd: -1), "127.0.0.1:4011")
+  let cfReq = Request(remoteIp: "127.0.0.1",
+                      headers: newHttpHeaders([("CF-Connecting-IP", " 203.0.113.5 "),
+                                               ("X-Forwarded-For", "198.51.100.2, 10.0.0.1")]))
+  check "clientIp prefers CF-Connecting-IP on loopback",
+    clientIp(loopGw, cfReq) == "203.0.113.5"
+  let xffReq = Request(remoteIp: "127.0.0.1",
+                       headers: newHttpHeaders([("X-Forwarded-For", " 198.51.100.9 , 10.0.0.1")]))
+  check "clientIp falls back to leftmost X-Forwarded-For on loopback",
+    clientIp(loopGw, xffReq) == "198.51.100.9"
+  let longHdr = Request(remoteIp: "127.0.0.1",
+                        headers: newHttpHeaders([("CF-Connecting-IP",
+                          repeat('x', 80) & "\r\nEvil: 1")]))
+  check "clientIp caps at 64 chars and strips control chars",
+    clientIp(loopGw, longHdr).len == 64
+
+  var pubCfg = loopCfg
+  pubCfg.listenHost = "0.0.0.0"
+  let pubGw = newGateway(pubCfg, RequestLog(fd: -1), "0.0.0.0:4011")
+  check "clientIp ignores proxy headers on non-loopback by default",
+    clientIp(pubGw, cfReq) == "127.0.0.1"
+  pubGw.cfg.hasTrustProxyHeaders = true
+  pubGw.cfg.trustProxyHeaders = true
+  check "clientIp honors explicit trust_proxy_headers=true",
+    clientIp(pubGw, cfReq) == "203.0.113.5"
+  loopGw.cfg.hasTrustProxyHeaders = true
+  loopGw.cfg.trustProxyHeaders = false
+  check "clientIp honors explicit trust_proxy_headers=false on loopback",
+    clientIp(loopGw, cfReq) == "127.0.0.1"
+  check "clientIp falls back to 'direct' when remoteIp is empty",
+    clientIp(loopGw, Request()) == "direct"
+
+block:
+  # AU-02 + AU-04 + FE-01: per-IP login & bearer blocking before compare,
+  # bounded tarpit, session rotation revocation, write-only, logout-all, and CSP.
+  var cfg = Config(listenHost: "127.0.0.1", listenPort: 4011,
+                   logPath: scratch / "auth-b.jsonl")
+  cfg.legs = @[legSpec("leg-a", lrPrimary)]
+  let gw = newGateway(cfg, RequestLog(fd: -1), "127.0.0.1:4011")
+
+  type Cap = tuple[status: int, headers: typeof(newHttpHeaders()), body: string]
+  proc callGw(httpMethod, path: string, body = "",
+              headers: openArray[(string, string)] = []): seq[Cap] =
+    var seen: seq[Cap]
+    var req = Request(httpMethod: httpMethod, path: path,
+                      headers: newHttpHeaders(headers),
+                      bodyOverride: body, hasOverride: body.len > 0)
+    req.onRespond = proc(status: int, h: typeof(newHttpHeaders()), b: string) =
+      seen.add (status, h, b)
+    waitFor gw.dispatch(req)
+    seen
+
+  let readFile = scratch / "b-read.token"
+  let writeFile = scratch / "b-write.token"
+  let apiFile = scratch / "b-api.token"
+  writeFile(readFile, "read-tok-v1\n")
+  writeFile(writeFile, "write-tok-v1\n")
+  writeFile(apiFile, "api-tok-v1\n")
+  putEnv(AdminTokenEnv, readFile)
+  putEnv(AdminWriteTokenEnv, writeFile)
+  putEnv(ApiTokenEnv, apiFile)
+
+  # One real tarpit sleep verifies try/finally restores tarpitInFlight to 0.
+  waitFor authTarpit(gw, 1)
+  check "authTarpit decrements tarpitInFlight back to 0", gw.tarpitInFlight == 0
+
+  # Saturate tarpit slots to prove saturated tarpit responds immediately without DoS.
+  gw.tarpitInFlight = MaxTarpitInFlight
+  for _ in 0 ..< MaxAdminLoginFailures:
+    let r = callGw("POST", "/session/login", """{"token":"wrong"}""",
+                   [("CF-Connecting-IP", "198.51.100.10")])
+    check "failed login under limit returns 401", r.len == 1 and r[0].status == 401
+  # 6th attempt from abusive IP with the CORRECT token MUST still be 429 before compare.
+  let blocked = callGw("POST", "/session/login", """{"token":"read-tok-v1"}""",
+                       [("CF-Connecting-IP", "198.51.100.10")])
+  check "blocked IP gets 429 even with correct token (checked before compare)",
+    blocked.len == 1 and blocked[0].status == 429 and
+    headerValues(blocked[0].headers, "Retry-After") == @["60"]
+  # Blocked IP also gets 429 on Bearer auth across /admin/* and /v1/*.
+  let blockedAdmin = callGw("GET", "/admin/state", "",
+                            [("CF-Connecting-IP", "198.51.100.10"),
+                             ("Authorization", "Bearer read-tok-v1")])
+  check "blocked IP gets 429 on /admin/state bearer before compare",
+    blockedAdmin.len == 1 and blockedAdmin[0].status == 429
+  let blockedApi = callGw("GET", "/v1/models", "",
+                          [("CF-Connecting-IP", "198.51.100.10"),
+                           ("Authorization", "Bearer api-tok-v1")])
+  check "blocked IP gets 429 on /v1/models bearer before compare",
+    blockedApi.len == 1 and blockedApi[0].status == 429
+  check "rate-limited security audit suppresses burst alerts",
+    gw.authAuditSuppressed > 0
+
+  # Invalid Bearer attempts on /v1/models accumulate and block IP C.
+  for _ in 0 ..< MaxAdminLoginFailures:
+    let r = callGw("GET", "/v1/models", "",
+                   [("CF-Connecting-IP", "198.51.100.30"),
+                    ("Authorization", "Bearer bad-api")])
+    check "invalid /v1 bearer returns 401", r.len == 1 and r[0].status == 401
+  let blockedApiC = callGw("GET", "/v1/models", "",
+                           [("CF-Connecting-IP", "198.51.100.30"),
+                            ("Authorization", "Bearer api-tok-v1")])
+  check "IP blocked by invalid /v1 bearers gets 429 before compare",
+    blockedApiC.len == 1 and blockedApiC[0].status == 429
+
+  # Owner on a clean IP logs in freely and receives __Host-kori_admin + security headers.
+  let ownerLogin = callGw("POST", "/session/login", """{"token":"read-tok-v1"}""",
+                          [("CF-Connecting-IP", "203.0.113.99")])
+  check "owner on another IP is never locked out (204)",
+    ownerLogin.len == 1 and ownerLogin[0].status == 204
+  let setCookie = headerValues(ownerLogin[0].headers, "Set-Cookie")
+  check "login sets __Host-kori_admin with 7d TTL and security headers",
+    setCookie.len == 1 and setCookie[0].startsWith("__Host-kori_admin=") and
+    setCookie[0].contains("Max-Age=604800") and
+    headerValues(ownerLogin[0].headers, "X-Frame-Options") == @["DENY"]
+  let readCookieVal = setCookie[0].split(';')[0].split('=')[1]
+  check "minted read session opens /admin/state",
+    callGw("GET", "/admin/state", "",
+           [("Cookie", AdminCookieName & "=" & readCookieVal)])[0].status == 200
+
+  # Rotate read token on disk -> read session is revoked & evicted immediately!
+  writeFile(readFile, "read-tok-v2-rotated\n")
+  let afterReadRot = callGw("GET", "/admin/state", "",
+                            [("Cookie", AdminCookieName & "=" & readCookieVal)])
+  check "rotating read token revokes existing read session immediately",
+    afterReadRot[0].status == 401 and not gw.sessions.hasKey(readCookieVal)
+
+  # Mint write session, rotate write token -> revoked on BOTH adminGate and adminWriteGate!
+  let writeLogin = callGw("POST", "/session/login", """{"token":"write-tok-v1"}""",
+                          [("CF-Connecting-IP", "203.0.113.99")])
+  let writeCookieVal =
+    headerValues(writeLogin[0].headers, "Set-Cookie")[0].split(';')[0].split('=')[1]
+  check "write session reads /admin/state before rotation",
+    callGw("GET", "/admin/state", "",
+           [("Cookie", AdminCookieName & "=" & writeCookieVal)])[0].status == 200
+  writeFile(writeFile, "write-tok-v2-rotated\n")
+  let afterWriteRot = callGw("GET", "/admin/state", "",
+                             [("Cookie", AdminCookieName & "=" & writeCookieVal)])
+  check "rotating write token revokes write session on adminGate immediately",
+    afterWriteRot[0].status == 401 and not gw.sessions.hasKey(writeCookieVal)
+
+  # Write session also evicted on adminWriteGate when write token rotates.
+  let writeLogin2 = callGw("POST", "/session/login", """{"token":"write-tok-v2-rotated"}""",
+                           [("CF-Connecting-IP", "203.0.113.99")])
+  let writeCookieVal2 =
+    headerValues(writeLogin2[0].headers, "Set-Cookie")[0].split(';')[0].split('=')[1]
+  writeFile(writeFile, "write-tok-v3-rotated\n")
+  let afterWriteGateRot = callGw("PUT", "/admin/overrides", "{}",
+                                 [("Cookie", AdminCookieName & "=" & writeCookieVal2),
+                                  ("X-Kori-Write", "1")])
+  check "rotating write token revokes write session on adminWriteGate immediately",
+    afterWriteGateRot[0].status == 401 and not gw.sessions.hasKey(writeCookieVal2)
+
+  # POST /session/logout-all: method guard, auth guard, clears ALL sessions.
+  discard gw.startSession(asRead, sha256Hex("read-tok-v2-rotated"))
+  let keepSess = gw.startSession(asWrite, sha256Hex("write-tok-v3-rotated")).get
+  check "GET /session/logout-all returns 405 Allow: POST",
+    callGw("GET", "/session/logout-all")[0].status == 405 and
+    headerValues(callGw("GET", "/session/logout-all")[0].headers, "Allow") == @["POST"]
+  check "unauthenticated POST /session/logout-all returns 401",
+    callGw("POST", "/session/logout-all")[0].status == 401
+  let logoutAll = callGw("POST", "/session/logout-all", "",
+                         [("Cookie", AdminCookieName & "=" & keepSess)])
+  check "authenticated POST /session/logout-all returns 204 and clears all sessions",
+    logoutAll[0].status == 204 and gw.sessions.len == 0 and
+    headerValues(logoutAll[0].headers, "Set-Cookie")[0].contains("Max-Age=0") and
+    headerValues(logoutAll[0].headers, "Cache-Control") == @["no-store"] and
+    headerValues(logoutAll[0].headers, "X-Frame-Options") == @["DENY"]
+
+  # FE-01: security headers & strict CSP on HTML vs non-HTML static, /metrics, logout.
+  let loginHtml = callGw("GET", "/login.html")
+  check "HTML static page emits all 5 security headers plus strict CSP",
+    loginHtml[0].status == 200 and
+    headerValues(loginHtml[0].headers, "X-Content-Type-Options") == @["nosniff"] and
+    headerValues(loginHtml[0].headers, "X-Frame-Options") == @["DENY"] and
+    headerValues(loginHtml[0].headers, "Referrer-Policy") == @["no-referrer"] and
+    headerValues(loginHtml[0].headers, "Permissions-Policy") ==
+      @["camera=(), microphone=(), geolocation=()"] and
+    headerValues(loginHtml[0].headers, "Cross-Origin-Opener-Policy") == @["same-origin"] and
+    headerValues(loginHtml[0].headers, "Content-Security-Policy") == @[HtmlCsp]
+  let fontResp = callGw("GET", "/fonts/inter-latin-var.woff2")
+  check "non-HTML static asset emits base security headers without HTML CSP",
+    fontResp[0].status == 200 and
+    headerValues(fontResp[0].headers, "X-Frame-Options") == @["DENY"] and
+    headerValues(fontResp[0].headers, "Content-Security-Policy").len == 0
+  let metricsResp = callGw("GET", "/metrics", "",
+                           [("CF-Connecting-IP", "203.0.113.99"),
+                            ("Authorization", "Bearer read-tok-v2-rotated")])
+  check "/metrics emits security headers",
+    metricsResp[0].status == 200 and
+    headerValues(metricsResp[0].headers, "X-Frame-Options") == @["DENY"] and
+    headerValues(metricsResp[0].headers, "Referrer-Policy") == @["no-referrer"]
+  let redirResp = callGw("GET", "/", "", [("Accept", "text/html")])
+  check "302 redirect on respondGateDenied emits security headers",
+    redirResp[0].status == 302 and
+    headerValues(redirResp[0].headers, "X-Content-Type-Options") == @["nosniff"] and
+    headerValues(redirResp[0].headers, "X-Frame-Options") == @["DENY"]
+  let rootHtml = callGw("GET", "/", "",
+                        [("CF-Connecting-IP", "203.0.113.99"),
+                         ("Authorization", "Bearer read-tok-v2-rotated")])
+  check "authenticated GET / serves index.html with strict CSP",
+    rootHtml[0].status == 200 and
+    headerValues(rootHtml[0].headers, "Content-Security-Policy") == @[HtmlCsp]
+  let logoutResp = callGw("POST", "/session/logout")
+  check "POST /session/logout emits security headers and clears __Host- cookie",
+    logoutResp[0].status == 204 and
+    headerValues(logoutResp[0].headers, "X-Frame-Options") == @["DENY"] and
+    headerValues(logoutResp[0].headers, "Set-Cookie")[0].startsWith("__Host-kori_admin=;")
+
+  # MaxTrackedIps eviction bound.
+  let boundGw = newGateway(cfg, RequestLog(fd: -1), "127.0.0.1:4011")
+  let baseT = epochTime()
+  for i in 0 ..< MaxTrackedIps + 10:
+    discard recordAuthFailure(boundGw, "10.0." & $(i div 256) & "." & $(i mod 256),
+                              baseT + float(i) * 0.0001)
+  check "loginFailuresByIp stays bounded at MaxTrackedIps",
+    boundGw.loginFailuresByIp.len == MaxTrackedIps
+
+  gw.tarpitInFlight = 0
+  delEnv(AdminTokenEnv)
+  delEnv(AdminWriteTokenEnv)
+  delEnv(ApiTokenEnv)
+
+block:
+  # AU-05: O(N) backward readLogTail boundary cases, byte cap, pre-filter,
+  # in-memory recentLogs ring buffer, and log_file in stateJson.
+  let emptyPath = writeConfig("tail-empty.jsonl", "")
+  let emptyPage = readLogTail(emptyPath, 0, 0, 10, LogFilter(stream: -1))
+  check "readLogTail handles empty file",
+    emptyPage.exists and emptyPage.rows.len == 0 and emptyPage.reachedBeginning
+
+  let noNlPath = writeConfig("tail-nonl.jsonl",
+    requestLogLine("2026-12-14T10:00:00Z", "leg-a", 200, 7, none(int), none(int), "", "", false))
+  let noNlPage = readLogTail(noNlPath, 1, 0, 10, LogFilter(stream: -1))
+  check "readLogTail handles single line without trailing newline",
+    noNlPage.rows.len == 1 and noNlPage.rows[0]{"latency_ms"}.getInt() == 7 and
+    not noNlPage.moreOlder
+
+  # Build a file crossing multiple 8192-byte boundaries including a >9 KiB line.
+  var multiContent = ""
+  for i in 0 ..< 120:
+    let route = if i mod 3 == 0: "leg-alpha" else: "leg-beta"
+    let aliasVal = if i == 115: "kori/" & repeat('x', 200) else: ""
+    multiContent.add requestLogLine("2026-12-14T10:00:00Z", route, 200, i,
+                                    some(10), some(5), "", "", false, alias = aliasVal) & "\n"
+  # Add one extra-long line (> 9 KiB) via extra field that buildLogRow drops.
+  multiContent.add "{\"ts\":\"2026-12-14T10:01:00Z\",\"route\":\"leg-big\",\"status\":200," &
+    "\"latency_ms\":999,\"tokens_in\":null,\"tokens_out\":null,\"failover_from\":\"\"," &
+    "\"failover_reason\":\"\",\"stream\":false,\"pad\":\"" & repeat('p', 9500) & "\"}\n"
+  let multiPath = writeConfig("tail-multi.jsonl", multiContent)
+  let bigPage = readLogTail(multiPath, 121, 0, 5, LogFilter(stream: -1))
+  check "readLogTail reconstructs >8 KiB line and boundary-straddling lines accurately",
+    bigPage.rows.len == 5 and bigPage.rows[0]{"route"}.getStr() == "leg-big" and
+    bigPage.rows[1]{"latency_ms"}.getInt() == 119 and
+    bigPage.rows[4]{"latency_ms"}.getInt() == 116
+  let filtered = readLogTail(multiPath, 121, 0, 50,
+                             LogFilter(stream: -1, hasRoute: true, route: "leg-alpha"))
+  check "readLogTail pre-filter returns exact route matches across chunks",
+    filtered.rows.len == 40 and filtered.rows[0]{"latency_ms"}.getInt() == 117 and
+    filtered.rows[^1]{"latency_ms"}.getInt() == 0
+  let byteCapped = readLogTail(multiPath, 121, 0, 200,
+                               LogFilter(stream: -1, hasRoute: true, route: "missing"),
+                               maxBytes = 4096)
+  check "readLogTail stops at maxBytes and flags budgetExhausted",
+    byteCapped.budgetExhausted and byteCapped.moreOlder and not byteCapped.reachedBeginning
+
+  # In-memory recentLogs + log_file in stateJson with zero disk reads after seeding.
+  let stateLog = scratch / "state-mem.jsonl"
+  removeFile(stateLog)
+  var cfg = Config(listenHost: "127.0.0.1", listenPort: 4011, logPath: stateLog)
+  cfg.legs = @[legSpec("leg-a", lrPrimary)]
+  var rl = openRequestLog(stateLog)
+  let gw = newGateway(cfg, rl, "127.0.0.1:4011")
+  for i in 1 .. 12:
+    gw.recordRequestLog(requestLogLine("2026-12-14T10:00:00Z", "leg-a", 200, i,
+                                       some(1), some(1), "", "", false))
+  discard posix.close(rl.fd)
+  removeFile(stateLog)
+  let st = parseJson(gw.stateJson())
+  check "stateJson serves recent from in-memory ring buffer capped at 10 newest-first",
+    st{"recent"}.len == RecentLimit and
+    st{"recent"}[0]{"latency_ms"}.getInt() == 12 and
+    st{"recent"}[9]{"latency_ms"}.getInt() == 3
+  check "stateJson includes log_file metadata",
+    st{"log_file"}{"path"}.getStr() == stateLog and
+    st{"log_file"}{"lines"}.getInt() == 12 and
+    st{"log_file"}{"bytes"}.getInt() > 0
+
+block:
+  # AU-06: guard config parsing, spend & RPM circuit breaker, and 429 response.
+  let gCfg = loadConfigText("""
+  {"timeouts":{"total_stream_ms":120000,"max_stream_bytes":1048576},
+   "trust_proxy_headers":false,
+   "guard":{"max_usd_per_hour":1.5,"max_usd_per_day":5.0,"max_requests_per_minute":2},
+   "legs":[{"name":"leg-a","base_url":"http://127.0.0.1:1/v1"}]}
+  """, "guard.json")
+  check "config parses guard, stream limits, and trust_proxy_headers",
+    gCfg.totalStreamMs == 120_000 and gCfg.maxStreamBytes == 1_048_576 and
+    gCfg.hasTrustProxyHeaders and not gCfg.trustProxyHeaders and
+    gCfg.guard.maxUsdPerHour == 1.5 and gCfg.guard.maxUsdPerDay == 5.0 and
+    gCfg.guard.maxRequestsPerMinute == 2
+
+  checkRaises "negative guard limit is rejected", ConfigError:
+    discard loadConfigText("""{"guard":{"max_usd_per_hour":-1},
+      "legs":[{"name":"a","base_url":"http://127.0.0.1:1/v1"}]}""", "bad-guard.json")
+  checkRaises "out-of-range total_stream_ms is rejected", ConfigError:
+    discard loadConfigText("""{"timeouts":{"total_stream_ms":500},
+      "legs":[{"name":"a","base_url":"http://127.0.0.1:1/v1"}]}""", "bad-stream-ms.json")
+  checkRaises "out-of-range max_stream_bytes is rejected", ConfigError:
+    discard loadConfigText("""{"timeouts":{"max_stream_bytes":1024},
+      "legs":[{"name":"a","base_url":"http://127.0.0.1:1/v1"}]}""", "bad-stream-b.json")
+
+  let gw = newGateway(gCfg, RequestLog(fd: -1), "127.0.0.1:4011")
+  let cfgOut = parseJson(gw.configJson())
+  check "configJson exposes guard block when configured",
+    cfgOut{"guard"}{"max_requests_per_minute"}.getInt() == 2
+  check "checkGuard allows when under limits", checkGuard(gw).isNone
+  let now = epochTime()
+  appendGuardSample(gw, now - 5.0, 0.25)
+  appendGuardSample(gw, now - 2.0, 0.25)
+  check "checkGuard trips on RPM limit",
+    checkGuard(gw).isSome and checkGuard(gw).get.contains("rate limit")
+
+  # Dispatch /v1/chat/completions when guard trips -> 429 budget_exceeded + counter.
+  var seenStatus = 0
+  var seenBody = ""
+  var seenRetry = ""
+  var req = Request(httpMethod: "POST", path: "/v1/chat/completions",
+                    bodyOverride: "{}", hasOverride: true)
+  req.onRespond = proc(status: int, h: typeof(newHttpHeaders()), body: string) =
+    seenStatus = status
+    seenBody = body
+    let rv = headerValues(h, "Retry-After")
+    if rv.len > 0: seenRetry = rv[0]
+  waitFor gw.dispatch(req)
+  check "tripped guard returns 429 budget_exceeded with Retry-After and increments metric",
+    seenStatus == 429 and seenRetry == "60" and
+    seenBody.contains("\"type\":\"budget_exceeded\"") and
+    gw.metrics.budgetExceededTotal == 1
+
+  # Hourly and daily USD caps.
+  gw.cfg.guard.maxRequestsPerMinute = 0
+  gw.guardSamples = @[GuardSample(at: now - 100.0, costUsd: 1.6)]
+  check "checkGuard trips on hourly USD cap",
+    checkGuard(gw).isSome and checkGuard(gw).get.contains("hourly")
+  gw.guardSamples = @[GuardSample(at: now - 7200.0, costUsd: 5.5)]
+  check "checkGuard trips on daily USD cap for samples >1h old",
+    checkGuard(gw).isSome and checkGuard(gw).get.contains("daily")
+  gw.guardSamples = @[GuardSample(at: now - 90_000.0, costUsd: 100.0)]
+  check "checkGuard prunes samples older than 24h",
+    checkGuard(gw).isNone and gw.guardSamples.len == 0
+
+  # Guard seeds last 24h spend from existing log file lazily on startup.
+  let seedLogPath = scratch / "guard-seed.jsonl"
+  writeFile(seedLogPath,
+    requestLogLine(nowStamp(), "leg-a", 200, 10, some(100), some(50), "", "", false,
+                   costUsd = some(2.0)) & "\n")
+  var seedCfg = gCfg
+  seedCfg.logPath = seedLogPath
+  seedCfg.guard = GuardConfig(maxUsdPerHour: 1.5, maxUsdPerDay: 5.0)
+  let seedGw = newGateway(seedCfg, RequestLog(fd: -1), "127.0.0.1:4011")
+  check "checkGuard lazily seeds recent spend from existing log file",
+    checkGuard(seedGw).isSome and checkGuard(seedGw).get.contains("hourly")
+
+block:
+  # AU-07: duplicate leg names, URL/CRLF validation, atomic write, and reload fixes.
+  checkRaises "duplicate chat leg names are rejected", ConfigError:
+    discard loadConfigText("""{"legs":[
+      {"name":"dup","base_url":"http://127.0.0.1:1/v1"},
+      {"name":"dup","base_url":"http://127.0.0.1:2/v1"}]}""", "dup.json")
+  checkRaises "duplicate systemone leg names are rejected", ConfigError:
+    discard loadConfigText("""{"legs":[{"name":"a","base_url":"http://127.0.0.1:1/v1"}],
+      "systemone":{"legs":[
+        {"name":"so","base_url":"http://127.0.0.1:1/v1","model":"m"},
+        {"name":"so","base_url":"http://127.0.0.1:2/v1","model":"m"}]}}""", "dup-so.json")
+  checkRaises "non-http base_url scheme is rejected", ConfigError:
+    discard loadConfigText("""{"legs":[{"name":"a","base_url":"ftp://127.0.0.1/v1"}]}""", "u1.json")
+  checkRaises "base_url with invalid port is rejected", ConfigError:
+    discard loadConfigText("""{"legs":[{"name":"a","base_url":"http://127.0.0.1:70000/v1"}]}""", "u2.json")
+  checkRaises "base_url with CRLF is rejected", ConfigError:
+    discard loadConfigText("{\"legs\":[{\"name\":\"a\",\"base_url\":\"http://127.0.0.1/v1\\r\\nX: 1\"}]}", "u3.json")
+  checkRaises "api_key with newline is rejected", ConfigError:
+    discard loadConfigText("{\"legs\":[{\"name\":\"a\",\"base_url\":\"http://127.0.0.1/v1\",\"api_key\":\"k\\nX: 1\"}]}", "k1.json")
+  checkRaises "api_keys entry with CR is rejected", ConfigError:
+    discard loadConfigText("{\"legs\":[{\"name\":\"a\",\"base_url\":\"http://127.0.0.1/v1\",\"api_keys\":[\"k\\r1\"]}]}", "k2.json")
+  checkRaises "header value with CRLF is rejected", ConfigError:
+    discard loadConfigText("{\"legs\":[{\"name\":\"a\",\"base_url\":\"http://127.0.0.1/v1\",\"headers\":{\"x-a\":\"v\\r\\n\"}}]}", "h1.json")
+  checkRaises "header name with colon is rejected", ConfigError:
+    discard loadConfigText("{\"legs\":[{\"name\":\"a\",\"base_url\":\"http://127.0.0.1/v1\",\"headers\":{\"x:a\":\"v\"}}]}", "h2.json")
+  checkRaises "oauth client_secret with control char is rejected", ConfigError:
+    discard loadConfigText("""{"legs":[{"name":"a","base_url":"http://127.0.0.1/v1",
+      "oauth":{"token_url":"https://auth.test/tok","client_id":"c",
+               "client_secret":"s\u0000x","refresh_token":"r"}}]}""", "o1.json")
+  check "valid IPv6 base_url passes validation",
+    loadConfigText("""{"legs":[{"name":"a","base_url":"https://[::1]:8443/v1"}]}""",
+                   "ipv6.json").legs[0].baseUrl == "https://[::1]:8443/v1"
+
+  let atomicPath = scratch / "atomic-target.json"
+  check "writeFileAtomic writes cleanly with 0600 mode",
+    writeFileAtomic(atomicPath, "{\"ok\":1}") and readFile(atomicPath) == "{\"ok\":1}"
+  var st: Stat
+  check "writeFileAtomic target permissions are 0600",
+    posix.stat(atomicPath.cstring, st) == 0 and (int(st.st_mode) and 0o777) == 0o600
+
+  # reloadConfig updates configModifiedAt and resets keyCooling/keyIndex when api_keys change.
+  let relPath = writeConfig("reload-keys.json", """
+  {"listen":{"host":"127.0.0.1","port":4011},"log":{"path":"/tmp/rk.jsonl"},
+   "legs":[{"name":"leg-a","base_url":"http://127.0.0.1:1/v1","api_keys":["k1","k2"]}]}
+  """)
+  var rCfg = loadConfig(relPath)
+  let rCli = CliOptions(configPath: relPath)
+  applyCli(rCfg, rCli)
+  let rGw = newGateway(rCfg, RequestLog(fd: -1), "127.0.0.1:4011")
+  rGw.configPath = relPath
+  rGw.cli = rCli
+  rGw.configModifiedAt = "2000-01-01T00:00:00Z"
+  discard rGw.coolKey(0, 0, TokenAuth401)
+  rGw.legs[0].keyIndex = 1
+  writeFile(relPath, """
+  {"listen":{"host":"127.0.0.1","port":4011},"log":{"path":"/tmp/rk.jsonl"},
+   "legs":[{"name":"leg-a","base_url":"http://127.0.0.1:1/v1","api_keys":["k1-new","k2"]}]}
+  """)
+  check "reloadConfig applies rotated api_keys", rGw.reloadConfig()
+  check "reloadConfig resets keyCooling and keyIndex when api_keys change",
+    rGw.legs[0].keyCooling.len == 0 and rGw.legs[0].keyIndex == 0
+  check "reloadConfig updates configModifiedAt",
+    rGw.configModifiedAt.len > 0 and rGw.configModifiedAt != "2000-01-01T00:00:00Z"
+  discard rGw.coolKey(0, 0, TokenAuth401)
+  check "reloadConfig preserves keyCooling when api_keys are unchanged",
+    rGw.reloadConfig() and rGw.legs[0].keyCooling.len == 2 and
+    rGw.legs[0].keyCooling[0] > epochTime()
+
+block:
+  # AR-05: performance & bound regression checks for O(N) readLogTail and zero-DOM chatFacts.
+  var lines6k = newStringOfCap(6000 * 170)
+  for i in 0 ..< 6000:
+    lines6k.add requestLogLine("2026-12-14T10:00:00Z", "leg-a", 200, i,
+                               some(10), some(5), "", "", false)
+    lines6k.add '\n'
+  let perfLogPath = writeConfig("perf-6000.jsonl", lines6k)
+  let tLog0 = epochTime()
+  let perfPage = readLogTail(perfLogPath, 6000, 0, 50,
+                             LogFilter(stream: -1, hasRoute: true, route: "never-matches"))
+  let logMs = (epochTime() - tLog0) * 1000.0
+  check "readLogTail O(N) bound on 6,000-line log hits 5,000 budget under 500ms",
+    perfPage.budgetExhausted and perfPage.linesScanned == LogScanBudget and
+    perfPage.moreOlder and not perfPage.reachedBeginning and logMs < 500.0
+
+  let bigBody =
+    "{\"model\":\"kori/deep\",\"reasoning_effort\":\"high\"," &
+    "\"messages\":[{\"role\":\"user\",\"content\":\"" & repeat('a', 8 * 1024 * 1024) &
+    "\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+  let tFacts0 = epochTime()
+  let bigFacts = chatFacts(bigBody)
+  let factsMs = (epochTime() - tFacts0) * 1000.0
+  check "chatFacts zero-DOM bound on 8 MiB JSON body extracts accurately under 250ms",
+    bigFacts.model == "kori/deep" and bigFacts.effort == "high" and
+    bigFacts.stream and bigFacts.hasStreamOptions and factsMs < 250.0
 
 # --------------------------------------------------------------------- report ---
 

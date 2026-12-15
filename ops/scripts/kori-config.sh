@@ -127,6 +127,14 @@ while IFS= read -r line || [ -n "$line" ]; do
   set_value "$key" "$value" || die "values line $line_number has an unknown key '$key'"
 done < "${VALUES_FILE:-/dev/stdin}"
 
+has_cntrl() { # has_cntrl <value> -> 0 if any ASCII control char (0x01-0x1F, 0x7F) is present
+  local LC_ALL=C
+  case "$1" in
+    *[[:cntrl:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 for key in KORI_OPENCODE_REFRESH_TOKEN KORI_OPENCODE_ACCESS_TOKEN KORI_OPENCODE_SESSION KORI_COMMANDCODE_API_KEY KORI_SINARCLOUD_API_KEY KORI_OPENCODE_GO_API_KEY; do
   case "$key" in
     KORI_OPENCODE_REFRESH_TOKEN) value="$v_refresh" ;;
@@ -145,6 +153,9 @@ for key in KORI_OPENCODE_REFRESH_TOKEN KORI_OPENCODE_ACCESS_TOKEN KORI_OPENCODE_
   case "$value" in
     __KORI_*) die "$key still holds the template placeholder" ;;
   esac
+  if has_cntrl "$value"; then
+    die "$key contains control characters (check for CR/LF or tabs)"
+  fi
 done
 
 # ── refuse to replace a live config, and keep the one it replaces ─────────────
@@ -187,12 +198,12 @@ json_escape() { # json_escape <value> -> the value safe inside a JSON string
 }
 
 subst() { # subst <line> <placeholder> <escaped-value>
-  local line="$1" placeholder="$2" value="$3"
-  if [ "${line#*"$placeholder"}" = "$line" ]; then
-    printf '%s' "$line"
-  else
-    printf '%s%s%s' "${line%%"$placeholder"*}" "$value" "${line#*"$placeholder"}"
-  fi
+  local rest="$1" placeholder="$2" value="$3" out=""
+  while [ "${rest#*"$placeholder"}" != "$rest" ]; do
+    out="${out}${rest%%"$placeholder"*}${value}"
+    rest="${rest#*"$placeholder"}"
+  done
+  printf '%s%s' "$out" "$rest"
 }
 
 TMP="$OUT.tmp.$$"

@@ -507,9 +507,12 @@ grep -qxF "podman pull $(sha_ref)" "$STATE/calls.log" && pass "pulled $(sha_ref)
 grep -q 'podman inspect -f {{ index .Labels "org.opencontainers.image.revision" }}' "$STATE/calls.log" \
   && pass "revision label read from the pulled image" || fail "revision label never read"
 grep -q 'cosign verify' "$STATE/calls.log" && pass "signature verified" || fail "cosign never ran"
-grep -qF -- '--certificate-identity-regexp ^https://github.com/nferdazel/kori/' "$STATE/calls.log" \
-  && pass "signature pinned to this repo's workflow identity" \
-  || fail "cosign identity not pinned to this repo"
+grep -qF -- '--certificate-identity https://github.com/nferdazel/kori/.github/workflows/ci.yml@refs/heads/main' "$STATE/calls.log" \
+  && pass "signature pinned to this repo's exact main ci.yml workflow identity" \
+  || fail "cosign identity not pinned to exact ci.yml@refs/heads/main: $(grep '^cosign' "$STATE/calls.log")"
+grep -qF -- '--certificate-identity-regexp' "$STATE/calls.log" \
+  && fail "cosign still uses broad --certificate-identity-regexp" \
+  || pass "cosign does not use broad --certificate-identity-regexp"
 grep -qxF "podman rmi $(sha_ref)" "$STATE/calls.log" && pass "sha tag removed after retag" \
   || fail "sha tag left behind: $(grep '^podman rmi' "$STATE/calls.log")"
 # The tag is only a filename: verification and the :local tag must use the digest the pulled
@@ -673,9 +676,10 @@ grep -q 'REJECTED at the edge' "$APP_DIR/logs/deploy.log" \
 [ "$(restarts)" = "0" ] && pass "caddy rejection restarted no kori-api" \
   || fail "caddy rejection still restarted kori-api"
 
-# ── scenario 3i: caddy down and no previous block -> remove the file, exit non-zero ─
-# The first deploy on a host has nothing to restore. The last state Caddy loaded is "no file at
-# this path", so the unloadable block is removed and the deploy fails loudly.
+# ── scenario 3i: caddy down and no previous block -> leave comment placeholder, exit non-zero ─
+# The first deploy on a host has nothing to restore, but /etc/caddy/Caddyfile imports site.caddy
+# unconditionally; deleting the file breaks every other site on qouver1. Write a comment-only
+# placeholder (matching the validation-failure path) and fail loudly.
 reset_state
 rm -rf "${APP_DIR:?}/caddy"
 happy_image
@@ -685,8 +689,15 @@ rc="$(run refs/heads/main)"
 grep -q 'public edge is down, human needed' "$APP_DIR/logs/deploy.log" \
   && pass "dead caddy is reported as an edge outage" \
   || fail "edge outage not reported: $(tail -3 "$APP_DIR/logs/deploy.log")"
-[ -f "$APP_DIR/caddy/site.caddy" ] && fail "dead caddy left the unloadable block in place" \
-  || pass "dead caddy removed the unloadable block"
+[ -f "$APP_DIR/caddy/site.caddy" ] \
+  && pass "dead caddy kept site.caddy in place as an empty import target" \
+  || fail "dead caddy removed site.caddy, breaking /etc/caddy/Caddyfile import"
+grep -q 'Bearer' "$APP_DIR/caddy/site.caddy" \
+  && fail "dead caddy left the bearer inside the withdrawn block" \
+  || pass "dead caddy withdrew the bearer from site.caddy"
+grep -q '^# kori edge block withdrawn: caddy restart failed$' "$APP_DIR/caddy/site.caddy" \
+  && pass "dead caddy wrote the comment-only placeholder" \
+  || fail "dead caddy placeholder unexpected: $(cat "$APP_DIR/caddy/site.caddy")"
 unset FAKE_SYSTEMCTL_CADDY
 
 # ── scenario 3j: a run that dies after the backup leaves no token copy behind ─
@@ -1312,6 +1323,111 @@ grep -q 'sudo systemctl restart caddy' "$STATE/calls.log" \
 grep -q 'rotated-dryrun-token' "$APP_DIR/caddy/site.caddy" \
   && pass "the new bearer is in the rendered block" || fail "the block still carries the old bearer"
 printf 'KORI_EDGE_TOKEN=dryrun-token\n' >"$APP_DIR/env/kori-prod.env"
+
+# ── scenario 3n: invalid KORI_EDGE_TOKEN (Caddyfile special chars) is refused ─
+# Quotes, braces, backslashes, or whitespace/CR/LF inside the bearer would break out of the
+# `"Bearer ..."` literal in site.caddy and inject Caddyfile directives. Fail closed before
+# touching site.caddy and never log the token value.
+for bad_tok in 'bad"quote' 'bad{brace' 'bad}brace' 'bad\slash' 'bad space' $'bad\nline'; do
+  reset_state
+  mkdir -p "$APP_DIR/caddy"
+  printf '# untouched previous block\n' >"$APP_DIR/caddy/site.caddy"
+  chmod 0640 "$APP_DIR/caddy/site.caddy"
+  PREV_EDGE_SUM="$(cksum <"$APP_DIR/caddy/site.caddy")"
+  printf "KORI_EDGE_TOKEN='%s'\n" "$bad_tok" >"$APP_DIR/env/kori-prod.env"
+  happy_image
+  export FAKE_CURL=ok
+  rc="$(run refs/heads/main)"
+  [ "$rc" != "0" ] && pass "invalid KORI_EDGE_TOKEN rejected ($rc)" \
+    || fail "invalid KORI_EDGE_TOKEN was accepted"
+  grep -q 'disallowed Caddyfile characters' "$APP_DIR/logs/deploy.log" \
+    && pass "invalid KORI_EDGE_TOKEN failure is named" \
+    || fail "invalid KORI_EDGE_TOKEN not named: $(tail -2 "$APP_DIR/logs/deploy.log")"
+  grep -qF 'bad' "$APP_DIR/logs/deploy.log" \
+    && fail "invalid KORI_EDGE_TOKEN leaked into deploy.log" \
+    || pass "invalid KORI_EDGE_TOKEN never printed to deploy.log"
+  [ "$(cksum <"$APP_DIR/caddy/site.caddy")" = "$PREV_EDGE_SUM" ] \
+    && pass "invalid KORI_EDGE_TOKEN left site.caddy untouched" \
+    || fail "invalid KORI_EDGE_TOKEN modified site.caddy"
+  grep -q 'sudo systemctl restart caddy' "$STATE/calls.log" \
+    && fail "invalid KORI_EDGE_TOKEN still restarted caddy" \
+    || pass "invalid KORI_EDGE_TOKEN never restarted caddy"
+done
+printf 'KORI_EDGE_TOKEN=dryrun-token\n' >"$APP_DIR/env/kori-prod.env"
+
+# ── scenario 21: ops-only Caddyfile change renders, validates, restarts Caddy, runs smoke ─
+# An ops-only commit changing ops/caddy/Caddyfile.kori.example must not be skipped by OPS_ONLY=1:
+# it renders site.caddy, validates, restarts Caddy, and runs smoke without pulling or restarting
+# kori-api.
+reset_state
+happy_image
+export FAKE_CURL=ok
+rc="$(run refs/heads/main)"
+[ "$rc" = "0" ] && pass "baseline deploy before ops-only edge test exits 0" \
+  || fail "baseline deploy exited $rc"
+BASE_REV="$(cat "$APP_DIR/.deployed_rev")"
+: >"$STATE/calls.log"
+: >"$APP_DIR/logs/deploy.log"
+rm -f "$APP_DIR/logs/smoke.log"
+printf '\n# ops-only caddy tweak\n' >>"$WORK/ops/caddy/Caddyfile.kori.example"
+git -C "$WORK" add ops/caddy/Caddyfile.kori.example
+git -C "$WORK" -c user.email=arif@kori.local -c user.name=Arif commit --quiet -m "ops: caddy tweak"
+git -C "$WORK" push --quiet origin HEAD:main
+rc="$(run refs/heads/main)"
+[ "$rc" = "0" ] && pass "ops-only Caddyfile change exits 0" \
+  || fail "ops-only Caddyfile change exited $rc: $(tail -3 "$APP_DIR/logs/deploy.log")"
+grep -q 'only docs/workflow/ops paths changed' "$APP_DIR/logs/deploy.log" \
+  && pass "ops-only Caddyfile change took OPS_ONLY path" \
+  || fail "ops-only Caddyfile change missed OPS_ONLY path"
+grep -q '^podman pull' "$STATE/calls.log" \
+  && fail "ops-only Caddyfile change pulled an image" \
+  || pass "ops-only Caddyfile change pulled no image"
+[ "$(restarts)" = "0" ] \
+  && pass "ops-only Caddyfile change did not restart kori-api" \
+  || fail "ops-only Caddyfile change restarted kori-api"
+grep -q 'ops-only caddy tweak' "$APP_DIR/caddy/site.caddy" \
+  && pass "ops-only Caddyfile change rendered updated site.caddy" \
+  || fail "ops-only Caddyfile change did not update site.caddy"
+grep -q 'sudo caddy validate' "$STATE/calls.log" \
+  && pass "ops-only Caddyfile change ran caddy validate" \
+  || fail "ops-only Caddyfile change skipped caddy validate"
+grep -q 'sudo systemctl restart caddy' "$STATE/calls.log" \
+  && pass "ops-only Caddyfile change restarted caddy" \
+  || fail "ops-only Caddyfile change did not restart caddy"
+grep -q 'smoke passed' "$APP_DIR/logs/deploy.log" \
+  && pass "ops-only Caddyfile change ran smoke gate" \
+  || fail "ops-only Caddyfile change skipped smoke gate: $(tail -3 "$APP_DIR/logs/deploy.log")"
+[ "$(cat "$APP_DIR/.deployed_rev")" = "$BASE_REV" ] \
+  && pass "ops-only Caddyfile change kept image .deployed_rev unchanged" \
+  || fail "ops-only Caddyfile change altered .deployed_rev"
+
+# ── scenario 22: ops-only README change restarts nothing ────────────────────
+: >"$STATE/calls.log"
+: >"$APP_DIR/logs/deploy.log"
+rm -f "$APP_DIR/logs/smoke.log"
+printf '# ops-only readme note\n' >"$WORK/README.md"
+git -C "$WORK" add README.md
+git -C "$WORK" -c user.email=arif@kori.local -c user.name=Arif commit --quiet -m "docs: readme note"
+git -C "$WORK" push --quiet origin HEAD:main
+rc="$(run refs/heads/main)"
+[ "$rc" = "0" ] && pass "ops-only README change exits 0" \
+  || fail "ops-only README change exited $rc: $(tail -3 "$APP_DIR/logs/deploy.log")"
+grep -q '^podman pull' "$STATE/calls.log" \
+  && fail "ops-only README change pulled an image" \
+  || pass "ops-only README change pulled no image"
+[ "$(restarts)" = "0" ] \
+  && pass "ops-only README change did not restart kori-api" \
+  || fail "ops-only README change restarted kori-api"
+grep -q 'sudo systemctl restart caddy' "$STATE/calls.log" \
+  && fail "ops-only README change restarted caddy" \
+  || pass "ops-only README change did not restart caddy"
+grep -q 'sudo caddy validate' "$STATE/calls.log" \
+  && fail "ops-only README change ran caddy validate" \
+  || pass "ops-only README change skipped caddy validate"
+grep -q 'live unit and edge block already match, nothing to deploy or restart' "$APP_DIR/logs/deploy.log" \
+  && pass "ops-only README change announced no-op" \
+  || fail "ops-only README no-op message missing: $(tail -3 "$APP_DIR/logs/deploy.log")"
+unset FAKE_CURL
 
 printf '\n%s\n' "artifacts: $ROOT"
 if [ "$FAILS" -eq 0 ]; then

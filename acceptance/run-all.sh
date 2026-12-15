@@ -23,15 +23,18 @@ fi
 # is not evidence about the binary.
 if command -v strings >/dev/null 2>&1; then
   want=$(tr -d ' \n\r' <"$ACC_DIR/../VERSION")
-  have=$(strings "$KORI_BIN" | sed -n 's/^@\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' | head -1)
-  if [ "$have" != "$want" ]; then
-    echo "KORI_BIN $KORI_BIN is version '$have', this tree is '$want'" >&2
+  # Linked dependencies (e.g. qummy 0.10.1 via prometheusMetrics) also embed `@X.Y.Z`
+  # literals, so verify that the tree's VERSION itself is embedded rather than taking head -1.
+  versions=$(strings "$KORI_BIN" | sed -n 's/^@\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' | sort -u)
+  if ! printf '%s\n' "$versions" | grep -qxF "$want"; then
+    have=$(printf '%s\n' "$versions" | tr '\n' ' ' | sed 's/ *$//')
+    echo "KORI_BIN $KORI_BIN has versions '$have', this tree is '$want'" >&2
     echo "rebuild it, or point KORI_BIN at a fresh build: KORI_BIN=/path/to/kori sh acceptance/run-all.sh" >&2
     exit 1
   fi
 fi
 
-CASES="a1-failover a2-dead-socket a3-deadlines a4-capacity a5-client-error a6-stream a7-toolcall a8-fresh a9-all-dead a10-admin a11-refresh a12-model-map a13-parity a14-ops a15-systemone a16-admin-auth a17-transport a18-log-write a19-admin-scan-budget a20-log-reopen a21-billing-402 a22-cooldown-ladder a23-honest-cooling a24-admin-overrides a25-rollback a26-systemone-balance"
+CASES="a1-failover a2-dead-socket a3-deadlines a4-capacity a5-client-error a6-stream a7-toolcall a8-fresh a9-all-dead a10-admin a11-refresh a12-model-map a13-parity a14-ops a15-systemone a16-admin-auth a17-transport a18-log-write a19-admin-scan-budget a20-log-reopen a21-billing-402 a22-cooldown-ladder a23-honest-cooling a24-admin-overrides a25-rollback a26-systemone-balance a27-security-paths a28-protocol-resilience"
 
 red=
 green=0

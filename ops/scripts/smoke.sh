@@ -19,6 +19,9 @@
 #      405 with kori's own JSON body on a GET of the v1 chat path, /admin/* stays unreachable from
 #      the edge, and the site block sends the host's security headers. The body matters: a 405 alone
 #      can come from any proxy in front of the origin.
+#   6. dashboard edge, only when KORI_DASH_URL is set: /v1/models, raw path-bypass probes
+#      (/v1%2fchat%2fcompletions, //x/v1/chat/completions), and /healthz answer 400 or 404, and
+#      /login.html answers 200.
 set -euo pipefail
 
 APP_DIR="${KORI_APP_DIR:-/srv/qouver/apps/kori}"
@@ -57,7 +60,10 @@ admin_code_auth() {
 # an explicit override for a manual run against a local binary.
 ADMIN_TOKEN="${KORI_ADMIN_TOKEN:-}"
 ADMIN_SOURCE="KORI_ADMIN_TOKEN"
-if [ -z "$ADMIN_TOKEN" ] && [ -r "$APP_DIR/etc/admin.token" ]; then
+if [ -z "$ADMIN_TOKEN" ] && [ -r "$APP_DIR/auth/admin.token" ]; then
+  ADMIN_TOKEN="$(tr -d '\r\n' <"$APP_DIR/auth/admin.token")"
+  ADMIN_SOURCE="$APP_DIR/auth/admin.token"
+elif [ -z "$ADMIN_TOKEN" ] && [ -r "$APP_DIR/etc/admin.token" ]; then
   ADMIN_TOKEN="$(tr -d '\r\n' <"$APP_DIR/etc/admin.token")"
   ADMIN_SOURCE="$APP_DIR/etc/admin.token"
 fi
@@ -109,8 +115,11 @@ if [ -f "$LOG_FILE" ]; then
   else
     ok "request log did not shrink ($before_lines lines, $after_size bytes)"
   fi
-  # Field contract: 9 fields, one line per request. A line that is not JSON means the writer is broken.
-  if tail -n 1 "$LOG_FILE" | python3 -c 'import json,sys; json.loads(sys.stdin.readline())' 2>/dev/null; then
+  # Field contract: 9 fields, one line per request. A 0-byte log on a fresh install is valid;
+  # any non-empty last line that is not JSON means the writer is broken.
+  if [ "$after_size" -eq 0 ]; then
+    ok "request log is empty, 0 bytes"
+  elif tail -n 1 "$LOG_FILE" | python3 -c 'import json,sys; json.loads(sys.stdin.readline())' 2>/dev/null; then
     ok "last log line parses as JSON"
   else
     bad "last log line is not valid JSON"
@@ -119,7 +128,7 @@ else
   bad "request log missing: $LOG_FILE"
 fi
 
-# ── 4. edge, when configured ────────────────────────────────────────────────
+# ── 5. edge, when configured ────────────────────────────────────────────────
 # A half-configured edge is a failure, not a skip: KORI_EDGE_URL without a token used to fall
 # through to the else branch, so the release gate could pass without ever testing the edge.
 if [ -n "${KORI_EDGE_URL:-}" ] && [ -z "${KORI_EDGE_TOKEN:-}" ]; then
@@ -173,6 +182,22 @@ elif [ -n "${KORI_EDGE_URL:-}" ]; then
   fi
 else
   warn "KORI_EDGE_URL/KORI_EDGE_TOKEN unset, edge checks skipped"
+fi
+
+# ── 6. dashboard edge, when configured ──────────────────────────────────────
+if [ -n "${KORI_DASH_URL:-}" ]; then
+  dash_url="${KORI_DASH_URL%/}"
+  dash_code() { curl -s --path-as-is -o /dev/null -w '%{http_code}' --max-time 10 "$@"; }
+  for p in /v1/models '/v1%2fchat%2fcompletions' '//x/v1/chat/completions' /healthz; do
+    c="$(dash_code "${dash_url}${p}")"
+    case "$c" in
+      400|404) ok "dash refuses $p -> $c" ;;
+      *) bad "dash answered $p with $c (expected 400 or 404)" ;;
+    esac
+  done
+  c="$(dash_code "${dash_url}/login.html")"
+  [ "$c" = "200" ] && ok "dash GET /login.html -> 200" \
+    || bad "dash GET /login.html -> $c (expected 200)"
 fi
 
 exit "$fail"

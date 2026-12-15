@@ -150,6 +150,7 @@ echo
 echo "=== A24f: cookie writes need the non-simple header, and the session is short"
 assert_eq "A24f login with the write token is 204" \
   "$(gate_login "$RUN/a24-wlogin" "$ADMIN_WRITE_TOKEN_VALUE")" "204"
+assert_present "A24f the write cookie is named __Host-kori_admin" "$RUN/a24-wlogin.head" "$ADMIN_COOKIE_NAME="
 assert_present "A24f the write session lives 12 h" "$RUN/a24-wlogin.head" "Max-Age=43200"
 wcookie=$(gate_cookie_value "$RUN/a24-wlogin.head")
 assert_eq "A24f a cookie write without X-Kori-Write is 403" \
