@@ -92,7 +92,10 @@ jobs:
       # static_files.nim cannot ship a dashboard nobody rebuilt. node setup stays out of this job;
       # image-web is the job that rebuilds dist from source.
       - name: Install dependencies
-        run: nimble install -d -y
+        run: |
+          set -eu
+          nimble refresh
+          nimble install -d -y
 
       # tools/gen-static.sh is deterministic (sorted, no timestamps, no absolute paths), so a
       # fresh regeneration on a clean tree must produce the committed bytes. A hand edit, a dist
