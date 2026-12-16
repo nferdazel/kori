@@ -11,6 +11,18 @@ this one, is the answer to "what is live".
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-17
+
+### Changed
+
+- **HTTP transport upgraded to `qummy == 0.14.1`** (from `0.10.1`): migrated `apps/api/src/kori.nim` to `defaultServerConfig()` with `installSignalHandlers = false` (preserving Kori's `SIGTERM`/`SIGINT` drain and `SIGHUP` config reload) and `ioThreads = 1` (keeping single-reactor socket semantics without Linux `SO_REUSEPORT`), and updated `.responded` → `.isResponded`. Brings per-connection `maxQueuedBytes` bounding on SSE `writeChunk` streaming, read-drain header memory capping, monotonic shutdown/close deadlines, `EMFILE` accept backoff, and `qippy 0.2.0` compression; raised `kori.nimble` minimum Nim requirement to `>= 2.4.2`.
+- **Dependencies & repository cleanup**: bumped `debian:bookworm-slim` base digest (`e67eeea`), `vite` (`8.4.0 → 8.4.2`), and `actions/setup-node` (`7.1.0 → 7.2.0`); pruned obsolete `0.10.x` release/audit reports and unused `dashboard-mockup/` prototype; synced repository docs to the modular `0.12.x` architecture.
+
+### Fixed
+
+- **CI Nimble metadata refresh**: added `nimble refresh` before `nimble install -d -y` in `.github/workflows/ci.yml` so restored `~/.nimble` fallback caches resolve newly bumped pinned packages cleanly.
+- **Fresh runtime apt security upgrades in CI**: added `no-cache-filters: runtime` to `Build image for scan` (and removed redundant `cache-from: type=gha` on `Push by digest`) so `apt-get upgrade` in the runtime stage always fetches newly released Debian security patches (including `CVE-2026-150246`) before Trivy scanning.
+
 ## [0.12.0] - 2026-12-15
 
 ### Security
