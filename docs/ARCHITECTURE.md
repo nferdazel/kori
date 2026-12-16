@@ -23,7 +23,7 @@ caller ──POST /v1/chat/completions──► qummy workers (64) ──pipe wa
 
 ## Module layout
 
-All application code compiles into one binary with zero external dependencies beyond `qummy == 0.10.1`.
+All application code compiles into one binary with zero external dependencies beyond `qummy == 0.14.1`.
 Internals live in an acyclic dependency graph under `apps/api/src/korilib/`, re-exported by
 `apps/api/src/kori.nim`:
 
