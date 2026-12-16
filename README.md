@@ -154,7 +154,7 @@ Requires **Nim 2.4.2** (+ OpenSSL dev headers), **jq/curl/python3** (acceptance 
 **shellcheck** (`./task ops`), and **Node 26 / pnpm 12** (only when editing `apps/web`).
 
 ```sh
-nimble install -d -y   # installs pinned qummy == 0.10.1 from Nimble registry
+nimble install -d -y   # installs pinned qummy == 0.14.1 from Nimble registry
 nim c -d:release --mm:orc --threads:on --hints:off -o:apps/api/src/kori apps/api/src/kori.nim
 umask 077; openssl rand -hex 32 > /tmp/kori-admin.token
 KORI_ADMIN_TOKEN_FILE=/tmp/kori-admin.token \

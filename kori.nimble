@@ -5,10 +5,10 @@ license     = "MIT"
 srcDir      = "apps/api/src"
 bin         = @["kori"]
 
-requires "nim >= 2.0.0"
+requires "nim >= 2.4.2"
 # Now in the nimble registry, so the name resolves; the exact version stays pinned because
 # kori's response path is written against this surface.
-requires "qummy == 0.10.1"
+requires "qummy == 0.14.1"
 
 task test, "Run the slice-1 unit tests":
   # -d:ssl because the unit test imports the gateway module, whose TLS path is

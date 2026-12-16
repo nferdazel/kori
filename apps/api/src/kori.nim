@@ -297,7 +297,7 @@ proc rejectQueuedJobs() =
     let next = tryRecv(jobQueue)
     if not next.dataAvailable:
       break
-    if next.msg.wire != nil and not next.msg.wire.responded:
+    if next.msg.wire != nil and not next.msg.wire.isResponded:
       respondShuttingDown(next.msg.wire)
     next.msg.done[].send(true)
 
@@ -369,7 +369,7 @@ proc drain(gateway: Gateway) {.async.} =
   rejectQueuedJobs()
   while activeJobs.len > 0:
     let entry = activeJobs[^1]
-    if not entry.signaled and entry.wire != nil and not entry.wire.responded:
+    if not entry.signaled and entry.wire != nil and not entry.wire.isResponded:
       respondShuttingDown(entry.wire)
     finishActiveJob(entry)
   if remaining > 0:
@@ -521,20 +521,26 @@ proc main() =
   # close instead of a half-built one.
   jobQueue.open()
   dispatchGateway = gateway
+  var transportConfig = defaultServerConfig()
+  transportConfig.workerThreads = WorkerThreads
+  # Single-dispatcher gateway: keep one reactor so Linux does not enable SO_REUSEPORT
+  # and socket bind conflicts fail fast.
+  transportConfig.ioThreads = 1
+  transportConfig.maxBodyLen = MaxRequestBytes
+  transportConfig.maxHeadersLen = MaxHeaderBytes
+  transportConfig.maxQueuedTasks = MaxQueuedRequests
+  transportConfig.headerTimeout = ReadTimeoutMs.float / 1000.0
+  transportConfig.bodyTimeout = BodyTimeoutS
+  transportConfig.idleTimeout = IdleTimeoutS
+  transportConfig.writeTimeout = WriteTimeoutS
+  transportConfig.shutdownDrainTimeout = TransportDrainS
+  transportConfig.overloadRetryAfter = 5
+  # Kori owns SIGTERM/SIGINT graceful drain and SIGHUP config reload via installStopHandlers.
+  transportConfig.installSignalHandlers = false
   dispatchServer = newServer(
     transportHandler,
     logHandler = transportLogHandler,
-    config = serverConfig(
-      workerThreads = WorkerThreads,
-      maxBodyLen = MaxRequestBytes,
-      maxHeadersLen = MaxHeaderBytes,
-      maxQueuedTasks = MaxQueuedRequests,
-      headerTimeout = ReadTimeoutMs.float / 1000.0,
-      bodyTimeout = BodyTimeoutS,
-      idleTimeout = IdleTimeoutS,
-      writeTimeout = WriteTimeoutS,
-      shutdownDrainTimeout = TransportDrainS,
-      overloadRetryAfter = 5))
+    config = transportConfig)
   gateway.transportMetrics = proc(): string =
     if dispatchServer == nil:
       return ""

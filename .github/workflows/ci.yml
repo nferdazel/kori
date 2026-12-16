@@ -92,7 +92,10 @@ jobs:
       # static_files.nim cannot ship a dashboard nobody rebuilt. node setup stays out of this job;
       # image-web is the job that rebuilds dist from source.
       - name: Install dependencies
-        run: nimble install -d -y
+        run: |
+          set -eu
+          nimble refresh
+          nimble install -d -y
 
       # tools/gen-static.sh is deterministic (sorted, no timestamps, no absolute paths), so a
       # fresh regeneration on a clean tree must produce the committed bytes. A hand edit, a dist
@@ -228,6 +231,9 @@ jobs:
           cache-from: type=gha
           # mode=min: 2026-11-26 run 45793935946 died in the GHA cache export, so cosign never ran.
           cache-to: type=gha,mode=min
+          # Always run apt-get upgrade in the runtime stage so stale cached layers cannot ship
+          # newly-patched Debian CVEs past Trivy while keeping the Nim build stage cached.
+          no-cache-filters: runtime
 
       - name: Scan image for CVEs (Trivy)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -266,7 +272,6 @@ jobs:
             KORI_REVISION=${{ steps.short.outputs.sha7 }}
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha
 
       - name: Install cosign
         if: github.event_name == 'push'
