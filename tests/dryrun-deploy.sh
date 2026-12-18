@@ -37,6 +37,18 @@ cat >"$BIN/podman" <<'STUB'
 #!/usr/bin/env bash
 S="${PODMAN_STATE:?}"
 printf 'podman %s\n' "$*" >>"$S/calls.log"
+image_id() { printf 'sha256:%s\n' "${FAKE_IMAGE_ID:-$(printf '1%.0s' {1..64})}"; }
+inspect_format() {
+  # The revision label proves the pulled image; the post-restart gate reads the running
+  # container's image ID and revision. Answer the format that was asked for: returning
+  # FAKE_REV for every format made the container's .Image a commit SHA instead of the
+  # image ID, so every healthy deploy failed the identity check.
+  case "$1" in
+    *'.Image'*) printf '%s\n' "${FAKE_RUNNING_ID:-$(image_id)}" ;;
+    *'.Labels'*) printf '%s\n' "${FAKE_RUNNING_REV:-${FAKE_REV:-}}" ;;
+    *) printf '%s\n' "${FAKE_REV:-}" ;;
+  esac
+}
 case "$1" in
   pull)
     # ok       : the registry serves the image for this commit
@@ -60,22 +72,30 @@ case "$1" in
     esac
     ;;
   inspect)
-    # The label the image claims. The harness passes the sha the host should compare against,
-    # so a mismatch is a scenario and not a coincidence.
-    printf '%s\n' "${FAKE_REV:-}"
+    inspect_format "${3:-}"
+    exit 0
+    ;;
+  container)
+    [ "${2:-}" = "inspect" ] && inspect_format "${4:-}"
     exit 0
     ;;
   image)
     if [ "${2:-}" = "inspect" ]; then
-      # The bytes just pulled claim this digest. The host must verify and tag the digest, not the
-      # mutable sha-<7> tag, so the harness reports one and scenario 3b asserts it is what moved
-      # :local. FAKE_REPO_DIGESTS replays the shape measured on qouver1, where one digest is
-      # recorded under both the registry and localhost.
-      if [ -n "${FAKE_REPO_DIGESTS:-}" ]; then
-        printf '%s\n' "$FAKE_REPO_DIGESTS"
-      else
-        printf '%s@sha256:%s\n' "${5%%:*}" "${FAKE_DIGEST:-$(printf 'a%.0s' {1..64})}"
-      fi
+      case "${4:-}" in
+        *'.Id'*) image_id ;;
+        *'.Digest'*) printf 'sha256:%s\n' "${FAKE_DIGEST:-$(printf 'a%.0s' {1..64})}" ;;
+        *)
+          # The bytes just pulled claim this digest. The host must verify and tag the digest, not the
+          # mutable sha-<7> tag, so the harness reports one and scenario 3b asserts it is what moved
+          # :local. FAKE_REPO_DIGESTS replays the shape measured on qouver1, where one digest is
+          # recorded under both the registry and localhost.
+          if [ -n "${FAKE_REPO_DIGESTS:-}" ]; then
+            printf '%s\n' "$FAKE_REPO_DIGESTS"
+          else
+            printf '%s@sha256:%s\n' "${5%%:*}" "${FAKE_DIGEST:-$(printf 'a%.0s' {1..64})}"
+          fi
+          ;;
+      esac
       exit 0
     fi
     [ "${2:-}" = "exists" ] || exit 0
