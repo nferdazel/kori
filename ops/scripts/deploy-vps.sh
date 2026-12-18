@@ -208,9 +208,15 @@ if [ "$SCRIPT_SWAPPED" = "1" ]; then
 fi
 
 wait_healthy() {
-  local deadline=$((SECONDS + HEALTH_GATE_SECONDS))
+  local deadline=$((SECONDS + HEALTH_GATE_SECONDS)) want running
   while [ "$SECONDS" -lt "$deadline" ]; do
     if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then
+      want="$(podman image inspect -f '{{.Id}}' "${IMAGE}:local" 2>/dev/null || true)"
+      running="$(podman container inspect -f '{{.Image}}' "$SERVICE" 2>/dev/null || true)"
+      if [ -z "$want" ] || [ "$running" != "$want" ]; then
+        log "ERROR: $SERVICE answers health but runs image '${running:-<empty>}', not :local '${want:-<empty>}'"
+        return 1
+      fi
       return 0
     fi
     sleep 2
@@ -742,6 +748,17 @@ elif ! run_smoke; then
   log "ERROR: health gate passed but smoke failed"
   GATE_OK=0
 fi
+if [ "$GATE_OK" = "1" ]; then
+  # Prove the running container is the :local image just tagged for this commit,
+  # not a stale container that still answers on the old process.
+  RUNNING_ID="$(podman inspect -f '{{.Image}}' "$SERVICE" 2>/dev/null || true)"
+  WANT_ID="$(podman image inspect -f '{{.Id}}' "${IMAGE}:local" 2>/dev/null || true)"
+  RUNNING_REV="$(podman inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$SERVICE" 2>/dev/null || true)"
+  if [ -z "$WANT_ID" ] || [ "$RUNNING_ID" != "$WANT_ID" ] || [ "$RUNNING_REV" != "$REV" ]; then
+    log "ERROR: container identity mismatch (running image '${RUNNING_ID:-<empty>}', :local '${WANT_ID:-<empty>}', revision '${RUNNING_REV:-<empty>}')"
+    GATE_OK=0
+  fi
+fi
 if [ "$GATE_OK" != "1" ]; then
   log "ERROR: rolling back to :prev"
   ROLLBACK_OK=0
@@ -782,6 +799,10 @@ fi
 
 # ── 8. Record what is actually serving ──────────────────────────────────────
 printf '%s\n' "$REV" >"$STATE_FILE"
+KORI_DIGEST="$(podman image inspect -f '{{.Digest}}' "${IMAGE}:local" 2>/dev/null || true)"
+if [ -n "$KORI_DIGEST" ]; then
+  printf '%s %s\n' "$REV" "$KORI_DIGEST" >"$APP_DIR/.deployed_image"
+fi
 log "==> deployed $REV, image tags: $(podman images --format '{{.Tag}}' "${IMAGE}" | sort | tr '\n' ' ')"
 # The image that lost both tags is what fills the store; :local and :prev keep theirs.
 podman image prune -f >/dev/null 2>&1 || true
