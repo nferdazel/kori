@@ -18,7 +18,7 @@
 # instead of via ARG so Dependabot's docker updater can read and bump the digest in review.
 
 # ── stage 1: nim ────────────────────────────────────────────────────────────
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS build
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS build
 
 # Nim tarball is verified, not trusted: a swapped tarball builds "successfully" with code that
 # is not ours. NIM_SHA256 has no default on purpose — read it from nim-lang.org/download and
@@ -66,7 +66,7 @@ RUN nim c -d:release --mm:orc --threads:on --hints:off \
   --out:/out/kori apps/api/src/kori.nim
 
 # ── stage 2: runtime ────────────────────────────────────────────────────────
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 # libssl3 + ca-certificates: the gateway dials providers over TLS. Without them the binary starts
 # and every leg fails at the first handshake, which reads as a provider outage.
